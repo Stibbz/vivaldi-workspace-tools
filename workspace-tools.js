@@ -1,7 +1,8 @@
 // Vivaldi Workspace Tools - UI mod, loaded by window.html (see install.ps1).
 // Adds a toolbar button with:
 //   - "Sort tabs into workspaces": on-demand version of Workspace Rules, with a preview.
-//   - "Edit rules": rule editor; rules live in localStorage, so edits apply without a restart.
+//   - "Rules": guided rule editor (add current site, suggestions for uncovered sites, live
+//     match counts); rules live in localStorage and save as you type.
 //   - "Close duplicate tabs": same URL in the same workspace, with a preview.
 //   - Per workspace: Sleep (discard all tabs) and Wake (reload sleeping tabs in small batches).
 // Relies on Vivaldi-private APIs (vivaldi.prefs, vivaldi.tabsPrivate); verified on 8.3.
@@ -242,10 +243,11 @@
 
   function compileRules(rules) {
     const compiled = [];
-    for (const rule of rules) {
+    for (const [index, rule] of rules.entries()) {
+      if (rule.workspaceId === undefined || rule.workspaceId === null) continue; // unfinished rule in the editor
       try {
         const tree = parseRuleExpression(rule.expression);
-        if (tree) compiled.push({ workspaceId: rule.workspaceId, tree });
+        if (tree) compiled.push({ index, workspaceId: rule.workspaceId, tree });
       } catch (error) {
         console.warn(LOG_PREFIX, `skipping invalid rule "${rule.expression}": ${error.message}`);
       }
@@ -392,221 +394,746 @@
     return sleepingTabs.length;
   }
 
+
+  // ---- Rule builder ------------------------------------------------------
+  // The editor shows a rule as "Site is / URL contains / Title contains" plus a list of
+  // values and saves it as an ordinary expression, so the stored format is unchanged.
+  // Anything the simple form can't express stays editable as an advanced query.
+  const RULE_KINDS = {
+    site: { label: 'Site is', operator: 'site', placeholder: 'youtube.com, youtu.be' },
+    url: { label: 'URL contains', operator: 'inurl', placeholder: 'docs, /wiki/' },
+    title: { label: 'Title contains', operator: 'intitle', placeholder: 'Jira, invoice' },
+    query: { label: 'Advanced query', placeholder: 'site:github.com -inurl:issues' },
+  };
+
+  // "a OR b OR c" where every term uses the same operator maps onto the simple form.
+  function describeExpression(expression) {
+    const advanced = { kind: 'query', values: [] };
+    let tokens;
+    try { tokens = tokenize(expression || ''); } catch { return advanced; }
+    if (!tokens.length) return { kind: 'site', values: [] };
+    if (tokens.length % 2 === 0) return advanced;
+    let operator = null;
+    const values = [];
+    for (const [index, token] of tokens.entries()) {
+      if (index % 2 === 1) {
+        if (token.type !== 'OR') return advanced;
+        continue;
+      }
+      if (token.type !== 'TERM' || (operator && token.operator !== operator)) return advanced;
+      operator = token.operator;
+      values.push(token.value);
+    }
+    return { kind: Object.keys(RULE_KINDS).find((kind) => RULE_KINDS[kind].operator === operator), values };
+  }
+
+  const splitValues = (text) => text.split(',').map((value) => value.trim()).filter(Boolean);
+
+  // Accepts what people paste: "https://www.youtube.com/" becomes "youtube.com".
+  function normalizeSite(value) {
+    return value.trim().toLowerCase()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+      .replace(/^www\./, '')
+      .replace(/[\s"()|]/g, '')
+      .replace(/[?#].*$/, '')
+      .replace(/\/+$/, '');
+  }
+
+  function quoteIfNeeded(value) {
+    const clean = value.replace(/"/g, '').trim();
+    return /[\s()|]/.test(clean) ? `"${clean}"` : clean;
+  }
+
+  function buildExpression(kind, values) {
+    const { operator } = RULE_KINDS[kind];
+    return values
+      .map((value) => (kind === 'site' ? normalizeSite(value) : quoteIfNeeded(value)))
+      .filter((value) => value && value !== '""')
+      .map((value) => `${operator}:${value}`)
+      .join(' OR ');
+  }
+
+  function siteOf(url) {
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const firstSegment = parsed.pathname.split('/').filter(Boolean)[0]?.toLowerCase();
+      return { host, section: firstSegment ? `${host}/${firstSegment}` : null };
+    } catch {
+      return null;
+    }
+  }
+
+  function firstMatchingRule(rules, page) {
+    return compileRules(rules).find((rule) => evaluate(rule.tree, page)) ?? null;
+  }
+
+  async function getCurrentTab() {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs.find((candidate) => candidate.id >= 0 && extDataOf(candidate).panelId === undefined);
+      return tab ? { tab, workspaceId: extDataOf(tab).workspaceId } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Sites with open tabs that no rule covers yet, busiest first, each with the workspace
+  // most of its tabs are already in.
+  function uncoveredSites(entries, rules) {
+    const compiled = compileRules(rules);
+    const bySite = new Map();
+    for (const { tab, workspaceId } of entries) {
+      if (!isWebTab(tab)) continue;
+      const page = pageOf(tab);
+      if (compiled.some((rule) => evaluate(rule.tree, page))) continue;
+      const site = siteOf(tab.url);
+      if (!site?.host) continue;
+      if (!bySite.has(site.host)) bySite.set(site.host, { host: site.host, tabs: [], workspaceCounts: new Map() });
+      const entry = bySite.get(site.host);
+      entry.tabs.push(tab);
+      if (workspaceId !== undefined) entry.workspaceCounts.set(workspaceId, (entry.workspaceCounts.get(workspaceId) ?? 0) + 1);
+    }
+    return [...bySite.values()]
+      .map((entry) => ({ ...entry, workspaceId: [...entry.workspaceCounts].sort((a, b) => b[1] - a[1])[0]?.[0] }))
+      .sort((a, b) => b.tabs.length - a.tabs.length || a.host.localeCompare(b.host));
+  }
+
   // ---- UI helpers --------------------------------------------------------
+  // Static SVG markup only; nothing user- or page-supplied goes through innerHTML.
+  const ICONS = {
+    app: '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.2"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.2"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.2"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.2" opacity=".45"/></svg>',
+    back: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3 5 8l5 5"/></svg>',
+    chevron: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3 5 5-5 5"/></svg>',
+    sort: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2" width="5" height="12" rx="1"/><rect x="9.5" y="2" width="5" height="12" rx="1"/><path d="M4 6h8m-2-2 2 2-2 2"/></svg>',
+    rules: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4h3m3 0h6M2 8h7m3 0h2M2 12h2m3 0h7"/><circle cx="6.5" cy="4" r="1.5"/><circle cx="10.5" cy="8" r="1.5"/><circle cx="5.5" cy="12" r="1.5"/></svg>',
+    duplicate: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 2.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 2.5 11"/></svg>',
+    sleep: '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M13.5 10.2A6 6 0 0 1 5.8 2.5a6 6 0 1 0 7.7 7.7Z"/></svg>',
+    wake: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1"/></svg>',
+    up: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4 10 4-4 4 4"/></svg>',
+    down: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>',
+    trash: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h11M6 4V2.5h4V4m-6 0 .6 9.1a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9L12 4"/></svg>',
+    plus: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>',
+    check: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8.5 3 3 7-7"/></svg>',
+    globe: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="6.3"/><path d="M1.7 8h12.6M8 1.7c-3.2 3.4-3.2 9.2 0 12.6m0-12.6c3.2 3.4 3.2 9.2 0 12.6"/></svg>',
+    workspace: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="1.5" y="3" width="13" height="10" rx="1.5"/><path d="M1.5 6h13"/></svg>',
+    arrow: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10m-3.5-3.5L13 8l-3.5 3.5"/></svg>',
+  };
+
+  const plural = (count, word, pluralWord = `${word}s`) => `${count} ${count === 1 ? word : pluralWord}`;
+
   function element(tag, properties = {}, children = []) {
     const node = document.createElement(tag);
     Object.assign(node, properties);
-    node.append(...children);
+    node.append(...children.filter((child) => child !== null && child !== undefined && child !== false));
     return node;
   }
 
-  function button(label, onClick, extraClass = '') {
-    return element('button', { textContent: label, className: `wst-action ${extraClass}`.trim(), onclick: onClick });
+  function icon(name, className = '') {
+    const node = element('span', { className: `wst-glyph ${className}`.trim() });
+    node.innerHTML = ICONS[name];
+    return node;
+  }
+
+  function button(label, onClick, { variant = '', iconName, title } = {}) {
+    const node = element('button', { type: 'button', className: `wst-button ${variant}`.trim(), onclick: onClick });
+    if (iconName) node.append(icon(iconName));
+    if (label) node.append(element('span', { textContent: label }));
+    if (title) node.title = title;
+    return node;
+  }
+
+  function iconButton(name, title, onClick) {
+    const node = button('', onClick, { variant: 'wst-icon-button', iconName: name, title });
+    node.setAttribute('aria-label', title);
+    return node;
+  }
+
+  // Vivaldi draws the select arrow with a pseudo-element on a wrapper; same here.
+  function selectBox(options, value, onChange, { placeholder, className = '' } = {}) {
+    const select = element('select');
+    const hasValue = options.some((option) => option.value === value);
+    if (placeholder && !hasValue) select.append(element('option', { value: '', textContent: placeholder, disabled: true, selected: true }));
+    for (const option of options) select.append(element('option', { value: option.value, textContent: option.label, selected: option.value === value }));
+    select.onchange = () => onChange(select.value);
+    return element('span', { className: `wst-select ${className}`.trim() }, [select]);
+  }
+
+  function workspaceOptions(workspaces) {
+    return workspaces.map((workspace) => ({ value: String(workspace.id), label: workspace.name }));
+  }
+
+  const workspaceById = (workspaces, id) => workspaces.find((workspace) => String(workspace.id) === String(id));
+
+  function favicon(tab) {
+    if (!tab?.favIconUrl) return icon('globe', 'wst-favicon');
+    const image = element('img', { className: 'wst-favicon', src: tab.favIconUrl, width: 16, height: 16, alt: '' });
+    image.onerror = () => image.replaceWith(icon('globe', 'wst-favicon'));
+    return image;
+  }
+
+  function workspaceAvatar(workspace) {
+    const emoji = typeof workspace?.emoji === 'string' ? workspace.emoji.trim() : '';
+    return emoji ? element('span', { className: 'wst-avatar', textContent: emoji }) : icon('workspace', 'wst-avatar');
   }
 
   function setBusy(popup, isBusy) {
     for (const node of popup.querySelectorAll('button, input, select')) node.disabled = isBusy;
   }
 
-  function resultView(popup, message) {
-    popup.replaceChildren(
-      element('div', { className: 'wst-title', textContent: message }),
-      element('div', { className: 'wst-actions' }, [button('Back', () => renderMain(popup))]),
-    );
+  function section(title, children, { hint } = {}) {
+    return element('section', { className: 'wst-section' }, [
+      element('h3', { className: 'wst-section-title', textContent: title }),
+      hint ? element('p', { className: 'wst-hint', textContent: hint }) : null,
+      ...children,
+    ]);
+  }
+
+  function notice(text, actions = [], tone = '') {
+    return element('div', { className: `wst-notice ${tone}`.trim(), role: 'status' }, [
+      element('span', { className: 'wst-notice-text', textContent: text }),
+      ...actions,
+    ]);
+  }
+
+  // Every view is header + scrolling body + optional footer, like Vivaldi's dialogs.
+  function showView(popup, { title, onBack, body, footer, wide = false }) {
+    popup.classList.toggle('wst-wide', wide);
+    popup.replaceChildren(...[
+      element('header', { className: 'wst-header' }, [
+        onBack ? iconButton('back', 'Back', onBack) : icon('app', 'wst-header-icon'),
+        element('h2', { textContent: title }),
+      ]),
+      element('div', { className: 'wst-body' }, body),
+      footer?.length ? element('footer', { className: 'wst-footer' }, footer) : null,
+    ].filter(Boolean));
+  }
+
+  // ---- Quick add ---------------------------------------------------------
+  // "Always put <site> in <workspace> [Add rule]": the shortest path to a working rule.
+  function quickAddControls({ site, workspaces, workspaceId, onAdd, compact = false }) {
+    let scope = site.host;
+    let chosenId = workspaceById(workspaces, workspaceId) ? String(workspaceId) : '';
+    const addButton = button(compact ? 'Add' : 'Add rule', () => {
+      const workspace = workspaceById(workspaces, chosenId);
+      if (workspace) onAdd({ workspaceId: workspace.id, expression: `site:${scope}` }, workspace);
+    }, { variant: 'wst-primary', iconName: compact ? 'plus' : undefined });
+    addButton.disabled = !chosenId;
+
+    const workspaceSelect = selectBox(workspaceOptions(workspaces), chosenId, (value) => {
+      chosenId = value;
+      addButton.disabled = !chosenId;
+    }, { placeholder: 'Choose workspace…' });
+
+    if (compact) return element('div', { className: 'wst-quick-row' }, [workspaceSelect, addButton]);
+
+    const scopeControl = site.section
+      ? selectBox([
+        { value: site.host, label: `All of ${site.host}` },
+        { value: site.section, label: `Only ${site.section}` },
+      ], scope, (value) => { scope = value; })
+      : null;
+    return element('div', { className: 'wst-quick' }, [
+      scopeControl,
+      element('div', { className: 'wst-quick-row' }, [
+        element('span', { className: 'wst-label', textContent: 'goes to' }),
+        workspaceSelect,
+        addButton,
+      ]),
+    ]);
+  }
+
+  function addRule(rule) {
+    const rules = loadRules();
+    rules.push(rule);
+    saveRules(rules);
+    return rules.length - 1;
+  }
+
+  async function countMatchingTabs(expression) {
+    const tree = parseRuleExpression(expression);
+    return (await getPageTabs()).filter((entry) => isWebTab(entry.tab) && evaluate(tree, pageOf(entry.tab))).length;
   }
 
   // ---- Main view ---------------------------------------------------------
-  async function renderMain(popup) {
-    popup.classList.remove('wst-wide-popup');
-    const ruleCount = loadRules().length;
-    popup.replaceChildren(
-      element('div', { className: 'wst-title', textContent: 'Workspace tools' }),
-      element('div', { className: 'wst-split' }, [
-        button('Sort tabs into workspaces…', () => renderSortPreview(popup), 'wst-grow'),
-        button(`Rules (${ruleCount})`, () => renderRules(popup)),
+  async function renderMain(popup, { flash } = {}) {
+    const [workspaces, entries, current, moves, duplicates] = await Promise.all([
+      getWorkspaces(), getPageTabs(), getCurrentTab(), planSort(), planDuplicateClose(),
+    ]);
+    const rules = loadRules();
+
+    showView(popup, {
+      title: 'Workspace Tools',
+      body: [
+        flash ?? null,
+        currentSiteCard(popup, { current, workspaces, rules }),
+        section('Tidy up', [
+          menuRow({
+            iconName: 'sort',
+            label: 'Sort tabs into workspaces',
+            detail: !rules.length ? 'Add a rule first' : moves.length ? `${plural(moves.length, 'tab')} to move` : 'Everything is in place',
+            onClick: () => (rules.length ? renderSortPreview(popup) : renderRules(popup)),
+            badge: moves.length || null,
+          }),
+          menuRow({
+            iconName: 'rules',
+            label: 'Rules',
+            detail: rules.length ? plural(rules.length, 'rule') : 'Decide which sites go where',
+            onClick: () => renderRules(popup),
+          }),
+          menuRow({
+            iconName: 'duplicate',
+            label: 'Close duplicate tabs',
+            detail: duplicates.length ? `${plural(duplicates.length, 'duplicate')} found` : 'No duplicates',
+            onClick: () => renderDuplicatePreview(popup),
+            disabled: !duplicates.length,
+          }),
+        ]),
+        section('Workspaces', workspaces.length
+          ? workspaces.map((workspace) => workspaceRow(popup, workspace, entries, current))
+          : [element('p', { className: 'wst-hint', textContent: 'No workspaces yet. Create one from the tab bar\'s workspace button.' })]),
+      ],
+    });
+  }
+
+  function menuRow({ iconName, label, detail, onClick, disabled = false, badge = null }) {
+    const row = element('button', { type: 'button', className: 'wst-item wst-menu-row', onclick: onClick, disabled }, [
+      icon(iconName, 'wst-item-icon'),
+      element('span', { className: 'wst-item-text' }, [
+        element('span', { className: 'wst-item-title', textContent: label }),
+        element('span', { className: 'wst-item-detail', textContent: detail }),
       ]),
-      button('Close duplicate tabs…', () => renderDuplicatePreview(popup), 'wst-wide'),
-      element('div', { className: 'wst-separator' }),
-    );
+      badge ? element('span', { className: 'wst-badge', textContent: String(badge) }) : null,
+      icon('chevron', 'wst-item-chevron'),
+    ]);
+    return row;
+  }
 
-    const entries = await getPageTabs();
-    for (const workspace of await getWorkspaces()) {
-      const tabs = entries.filter((entry) => entry.workspaceId === workspace.id).map((entry) => entry.tab);
-      const awakeCount = tabs.filter((tab) => !tab.discarded).length;
-      const status = element('span', { className: 'wst-count', textContent: `${awakeCount}/${tabs.length} awake` });
-
-      const sleepButton = button('Sleep', async () => {
-        setBusy(popup, true);
-        status.textContent = 'sleeping…';
-        await sleepWorkspace(workspace.id);
-        renderMain(popup);
-      });
-      const wakeButton = button('Wake', async () => {
-        setBusy(popup, true);
-        await wakeWorkspace(workspace.id, (doneCount, totalCount) => { status.textContent = `waking ${doneCount}/${totalCount}`; });
-        renderMain(popup);
-      });
-      sleepButton.disabled = awakeCount === 0;
-      wakeButton.disabled = awakeCount === tabs.length;
-
-      popup.append(element('div', { className: 'wst-row' }, [
-        element('span', { className: 'wst-name', textContent: workspace.name }),
-        status, sleepButton, wakeButton,
-      ]));
+  function currentSiteCard(popup, { current, workspaces, rules }) {
+    const site = current && isWebTab(current.tab) ? siteOf(current.tab.url) : null;
+    if (!site?.host) {
+      return element('div', { className: 'wst-card wst-card-muted' }, [
+        icon('globe', 'wst-favicon'),
+        element('span', { textContent: 'Open a web page to make a rule for its site in one click.' }),
+      ]);
     }
+
+    const head = element('div', { className: 'wst-card-head' }, [
+      favicon(current.tab),
+      element('div', { className: 'wst-card-title' }, [
+        element('strong', { textContent: site.host }),
+        element('span', { className: 'wst-item-detail', textContent: 'Current tab' }),
+      ]),
+    ]);
+
+    const match = firstMatchingRule(rules, pageOf(current.tab));
+    if (match) {
+      const target = workspaceById(workspaces, match.workspaceId);
+      const misplaced = target && String(current.workspaceId) !== String(target.id);
+      return element('div', { className: 'wst-card' }, [
+        head,
+        element('div', { className: 'wst-covered' }, [
+          icon('check', 'wst-ok'),
+          element('span', { textContent: target ? `Goes to ${target.name}` : 'Rule points at a deleted workspace' }),
+          element('span', { className: 'wst-item-detail', textContent: `· rule ${match.index + 1}` }),
+          button('Edit', () => renderRules(popup, { focusIndex: match.index }), { variant: 'wst-link' }),
+        ]),
+        misplaced ? element('p', { className: 'wst-hint', textContent: 'This tab is in another workspace right now. Sort tabs to move it.' }) : null,
+      ]);
+    }
+
+    return element('div', { className: 'wst-card' }, [
+      head,
+      element('p', { className: 'wst-card-lead', textContent: 'No rule for this site yet. Where should it go?' }),
+      quickAddControls({
+        site,
+        workspaces,
+        workspaceId: current.workspaceId,
+        onAdd: async (rule, workspace) => {
+          addRule(rule);
+          await renderMain(popup, { flash: await addedNotice(popup, rule, workspace) });
+        },
+      }),
+    ]);
+  }
+
+  // After adding a rule, say what it does and offer to apply it right away.
+  async function addedNotice(popup, rule, workspace) {
+    const moves = (await planSort()).filter((move) => String(move.toId) === String(workspace.id));
+    const matching = await countMatchingTabs(rule.expression);
+    const text = `Added: ${rule.expression.replace(/^site:/, '')} → ${workspace.name}. `
+      + (moves.length ? `${plural(moves.length, 'open tab')} can move there now.` : `${plural(matching, 'open tab')} already there.`);
+    return notice(text, moves.length ? [button('Sort now', () => renderSortPreview(popup), { variant: 'wst-primary' })] : [], 'wst-success');
+  }
+
+  function workspaceRow(popup, workspace, entries, current) {
+    const tabs = entries.filter((entry) => entry.workspaceId === workspace.id).map((entry) => entry.tab);
+    const sleepingCount = tabs.filter((tab) => tab.discarded).length;
+    const awakeCount = tabs.length - sleepingCount;
+    const detail = element('span', {
+      className: 'wst-item-detail',
+      textContent: plural(tabs.length, 'tab') + (sleepingCount ? ` · ${sleepingCount} asleep` : ''),
+    });
+
+    const sleepButton = iconButton('sleep', 'Sleep: unload all tabs in this workspace', async () => {
+      setBusy(popup, true);
+      detail.textContent = 'Putting tabs to sleep…';
+      await sleepWorkspace(workspace.id);
+      renderMain(popup);
+    });
+    const wakeButton = iconButton('wake', 'Wake: reload sleeping tabs, a few at a time', async () => {
+      setBusy(popup, true);
+      await wakeWorkspace(workspace.id, (doneCount, totalCount) => { detail.textContent = `Waking ${doneCount} of ${totalCount}…`; });
+      renderMain(popup);
+    });
+    sleepButton.disabled = awakeCount === 0;
+    wakeButton.disabled = sleepingCount === 0;
+
+    const isCurrent = current && current.workspaceId === workspace.id;
+    return element('div', { className: `wst-item wst-workspace${isCurrent ? ' wst-current' : ''}` }, [
+      workspaceAvatar(workspace),
+      element('span', { className: 'wst-item-text' }, [
+        element('span', { className: 'wst-item-title', textContent: workspace.name }),
+        detail,
+      ]),
+      element('span', { className: 'wst-controls' }, [sleepButton, wakeButton]),
+    ]);
   }
 
   // ---- Preview views -----------------------------------------------------
-  function renderPreview(popup, { title, emptyTitle, lines, confirmLabel, onConfirm }) {
-    const list = element('div', { className: 'wst-list' });
-    for (const line of lines) list.append(element('div', { className: 'wst-line', title: line.title, textContent: line.text }));
-    const actions = element('div', { className: 'wst-actions' }, [button('Back', () => renderMain(popup))]);
-    if (lines.length) {
-      actions.append(button(confirmLabel, async () => {
-        setBusy(popup, true);
-        resultView(popup, await onConfirm());
-      }, 'wst-primary'));
-    }
-    popup.replaceChildren(element('div', { className: 'wst-title', textContent: lines.length ? title : emptyTitle }), list, actions);
+  function tabLine(tab, detailText) {
+    return element('div', { className: 'wst-tab-line', title: tab.url }, [
+      favicon(tab),
+      element('span', { className: 'wst-tab-title', textContent: tab.title || tab.url }),
+      detailText ? element('span', { className: 'wst-item-detail', textContent: detailText }) : null,
+    ]);
   }
 
-  async function renderSortPreview(popup) {
+  function groupBy(items, keyOf) {
+    const groups = new Map();
+    for (const item of items) {
+      const key = keyOf(item);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    return groups;
+  }
+
+  function resultView(popup, message, onBack) {
+    showView(popup, {
+      title: 'Done',
+      onBack,
+      body: [notice(message, [], 'wst-success')],
+      footer: [button('Done', onBack, { variant: 'wst-primary' })],
+    });
+  }
+
+  async function renderSortPreview(popup, { onBack = () => renderMain(popup) } = {}) {
     const moves = await planSort();
-    renderPreview(popup, {
-      title: `Move ${moves.length} tab(s)?`,
-      emptyTitle: loadRules().length ? 'Nothing to move' : 'No rules yet - add some under Rules',
-      lines: moves.map((move) => ({ title: move.tab.url, text: `${move.fromName} → ${move.toName}: ${move.tab.title || move.tab.url}` })),
-      confirmLabel: `Move ${moves.length}`,
-      onConfirm: async () => {
-        const { movedCount, failedCount } = await applySort(moves);
-        return `Moved ${movedCount} tab(s)` + (failedCount ? `, ${failedCount} failed (see console)` : '');
-      },
+    const body = moves.length
+      ? [...groupBy(moves, (move) => move.toName)].map(([toName, group]) => element('section', { className: 'wst-section' }, [
+        element('h3', { className: 'wst-section-title wst-destination' }, [icon('arrow'), element('span', { textContent: `${toName} (${group.length})` })]),
+        ...group.map((move) => tabLine(move.tab, `from ${move.fromName}`)),
+      ]))
+      : [element('div', { className: 'wst-empty' }, [
+        icon('check', 'wst-ok'),
+        element('p', { textContent: loadRules().length ? 'Every tab already matches its rule.' : 'No rules yet. Add a rule to say which sites go where.' }),
+        loadRules().length ? null : button('Set up rules', () => renderRules(popup), { variant: 'wst-primary' }),
+      ])];
+    showView(popup, {
+      title: moves.length ? `Move ${plural(moves.length, 'tab')}?` : 'Nothing to sort',
+      onBack,
+      body,
+      footer: moves.length ? [
+        button('Cancel', onBack),
+        button(`Move ${plural(moves.length, 'tab')}`, async () => {
+          setBusy(popup, true);
+          const { movedCount, failedCount } = await applySort(moves);
+          resultView(popup, `Moved ${plural(movedCount, 'tab')}.` + (failedCount ? ` ${failedCount} could not be moved (see console).` : ''), onBack);
+        }, { variant: 'wst-primary' }),
+      ] : [],
     });
   }
 
   async function renderDuplicatePreview(popup) {
+    const onBack = () => renderMain(popup);
     const closures = await planDuplicateClose();
-    renderPreview(popup, {
-      title: `Close ${closures.length} duplicate tab(s)?`,
-      emptyTitle: 'No duplicates',
-      lines: closures.map((closure) => ({ title: closure.tab.url, text: `${closure.workspaceName}: ${closure.tab.title || closure.tab.url}` })),
-      confirmLabel: `Close ${closures.length}`,
-      onConfirm: async () => `Closed ${await applyDuplicateClose(closures)} duplicate tab(s)`,
+    showView(popup, {
+      title: closures.length ? `Close ${plural(closures.length, 'duplicate')}?` : 'No duplicates',
+      onBack,
+      body: closures.length
+        ? [
+          element('p', { className: 'wst-hint', textContent: 'Same address in the same workspace. The active, pinned or loaded copy is kept.' }),
+          ...[...groupBy(closures, (closure) => closure.workspaceName)].map(([workspaceName, group]) => section(workspaceName, group.map((closure) => tabLine(closure.tab)))),
+        ]
+        : [element('div', { className: 'wst-empty' }, [icon('check', 'wst-ok'), element('p', { textContent: 'No tab is open twice in the same workspace.' })])],
+      footer: closures.length ? [
+        button('Cancel', onBack),
+        button(`Close ${plural(closures.length, 'tab')}`, async () => {
+          setBusy(popup, true);
+          resultView(popup, `Closed ${plural(await applyDuplicateClose(closures), 'duplicate tab')}.`, onBack);
+        }, { variant: 'wst-primary wst-danger' }),
+      ] : [],
     });
   }
 
   // ---- Rules editor ------------------------------------------------------
-  // Edits a draft copy; nothing is stored until Save. Each row shows live how many
-  // open tabs its expression matches (hover for titles), or the syntax error.
-  async function renderRules(popup) {
-    popup.classList.add('wst-wide-popup');
-    const workspaces = await getWorkspaces();
-    const pages = (await getPageTabs()).filter((entry) => isWebTab(entry.tab)).map((entry) => ({ tab: entry.tab, page: pageOf(entry.tab) }));
-    const draft = loadRules().map((rule) => ({ ...rule }));
-    const list = element('div', { className: 'wst-rules' });
-    const message = element('div', { className: 'wst-message' });
+  // Edits apply as you type (unfinished rules are skipped when sorting). Each rule reads as
+  // a sentence: "When [Site is] [youtube.com] move to [Media]", with a live count of the
+  // open tabs it matches.
+  async function renderRules(popup, { focusIndex, flash } = {}) {
+    const [workspaces, entries, current] = await Promise.all([getWorkspaces(), getPageTabs(), getCurrentTab()]);
+    const pages = entries.filter((entry) => isWebTab(entry.tab)).map((entry) => ({ ...entry, page: pageOf(entry.tab) }));
+    const rules = loadRules();
+    const states = rules.map((rule) => ({ ...describeExpression(rule.expression), lastQuery: rule.expression }));
 
-    const renderRows = () => {
-      list.replaceChildren();
-      draft.forEach((rule, index) => {
-        const select = element('select', { className: 'wst-select' });
-        if (!workspaces.some((workspace) => workspace.id === rule.workspaceId)) {
-          select.append(element('option', { value: '', textContent: 'Workspace…', selected: true }));
-        }
-        for (const workspace of workspaces) {
-          select.append(element('option', { value: String(workspace.id), textContent: workspace.name, selected: workspace.id === rule.workspaceId }));
-        }
-        select.onchange = () => { rule.workspaceId = workspaces.find((workspace) => String(workspace.id) === select.value)?.id; };
+    const suggestionsHost = element('div');
+    const list = element('div', { className: 'wst-rule-list' });
+    const flashHost = element('div', {}, [flash ?? null]);
+    const commit = () => { saveRules(rules); renderSuggestions(); };
 
-        const input = element('input', { className: 'wst-expression', value: rule.expression, placeholder: 'site:youtube.com OR site:youtu.be', spellcheck: false });
-        const status = element('span', { className: 'wst-status' });
-        const errorLine = element('div', { className: 'wst-error' });
-        const updateStatus = () => {
-          rule.expression = input.value;
-          errorLine.textContent = '';
-          input.classList.remove('wst-invalid');
-          try {
-            const tree = parseRuleExpression(input.value);
-            const matching = tree ? pages.filter((entry) => evaluate(tree, entry.page)) : [];
-            status.textContent = tree ? `${matching.length} tab${matching.length === 1 ? '' : 's'}` : '';
-            status.title = matching.slice(0, 25).map((entry) => entry.tab.title || entry.tab.url).join('\n');
-          } catch (error) {
-            status.textContent = 'error';
-            status.title = '';
-            errorLine.textContent = `${error.message} (character ${error.position + 1})`;
-            input.classList.add('wst-invalid');
-          }
-        };
-        input.oninput = updateStatus;
-        updateStatus();
+    const rerender = (options = {}) => renderRules(popup, options);
 
-        const swap = (otherIndex) => {
-          [draft[index], draft[otherIndex]] = [draft[otherIndex], draft[index]];
-          renderRows();
-        };
-        const upButton = button('↑', () => swap(index - 1), 'wst-icon');
-        const downButton = button('↓', () => swap(index + 1), 'wst-icon');
-        const deleteButton = button('✕', () => { draft.splice(index, 1); renderRows(); }, 'wst-icon');
-        upButton.disabled = index === 0;
-        downButton.disabled = index === draft.length - 1;
-        upButton.title = 'Move up (earlier rules win)';
-        deleteButton.title = 'Delete rule';
-
-        list.append(element('div', { className: 'wst-rule' }, [
-          element('div', { className: 'wst-rule-row' }, [select, input, status, upButton, downButton, deleteButton]),
-          errorLine,
-        ]));
-      });
-      if (!draft.length) list.append(element('div', { className: 'wst-empty', textContent: 'No rules yet.' }));
+    const addAndShow = async (rule, workspace) => {
+      rules.push(rule);
+      saveRules(rules);
+      rerender({ focusIndex: rules.length - 1, flash: await addedNotice(popup, rule, workspace) });
     };
 
-    const save = () => {
-      const problems = [];
-      draft.forEach((rule, index) => {
-        if (!rule.expression.trim()) return;
-        if (!workspaces.some((workspace) => workspace.id === rule.workspaceId)) problems.push(`rule ${index + 1}: pick a workspace`);
-        try { parseRuleExpression(rule.expression); } catch (error) { problems.push(`rule ${index + 1}: ${error.message}`); }
-      });
-      if (problems.length) {
-        message.textContent = problems.join('; ');
+    function renderSuggestions() {
+      const sites = uncoveredSites(entries, rules);
+      const currentSite = current && isWebTab(current.tab) ? siteOf(current.tab.url) : null;
+      // The current tab's site goes first, whether or not it has the most tabs.
+      if (currentSite) {
+        const index = sites.findIndex((site) => site.host === currentSite.host);
+        if (index > 0) sites.unshift(...sites.splice(index, 1));
+      }
+      const shown = sites.slice(0, 5);
+      if (!shown.length) {
+        suggestionsHost.replaceChildren();
         return;
       }
-      saveRules(draft.filter((rule) => rule.expression.trim()));
-      renderMain(popup);
-    };
+      suggestionsHost.replaceChildren(section('Quick add', shown.map((site) => {
+        const isCurrent = currentSite?.host === site.host;
+        return element('div', { className: 'wst-item wst-suggestion' }, [
+          favicon(isCurrent ? current.tab : site.tabs[0]),
+          element('span', { className: 'wst-item-text' }, [
+            element('span', { className: 'wst-item-title', textContent: site.host }),
+            element('span', { className: 'wst-item-detail', textContent: (isCurrent ? 'Current tab · ' : '') + `${plural(site.tabs.length, 'open tab')}` }),
+          ]),
+          quickAddControls({
+            site: { host: site.host },
+            workspaces,
+            workspaceId: isCurrent ? current.workspaceId : site.workspaceId,
+            compact: true,
+            onAdd: addAndShow,
+          }),
+        ]);
+      }), { hint: 'Sites you have open that no rule covers yet.' }));
+    }
 
-    renderRows();
-    popup.replaceChildren(
-      element('div', { className: 'wst-title', textContent: 'Sort rules' }),
-      element('details', { className: 'wst-help' }, [
-        element('summary', { textContent: 'Syntax' }),
-        element('pre', { textContent: SYNTAX_HELP }),
-      ]),
-      list,
-      message,
-      element('div', { className: 'wst-actions' }, [
-        button('+ Add rule', () => { draft.push({ workspaceId: undefined, expression: '' }); renderRows(); list.lastElementChild?.querySelector('input')?.focus(); }, 'wst-left'),
-        button('Cancel', () => renderMain(popup)),
-        button('Save', save, 'wst-primary'),
-      ]),
-    );
+    function renderList() {
+      list.replaceChildren();
+      rules.forEach((rule, index) => list.append(ruleCard(index)));
+      if (!rules.length) {
+        list.append(element('div', { className: 'wst-empty' }, [
+          element('p', { textContent: 'No rules yet. Pick a site under Quick add, or start from scratch with New rule.' }),
+        ]));
+      }
+    }
+
+    function ruleCard(index) {
+      const rule = rules[index];
+      const state = states[index];
+      const card = element('div', { className: 'wst-rule' });
+      const input = element('input', { type: 'text', spellcheck: false, value: state.kind === 'query' ? rule.expression : state.values.join(', ') });
+      const preview = element('div', { className: 'wst-rule-preview' });
+      const status = element('button', { type: 'button', className: 'wst-match' });
+      const matchList = element('div', { className: 'wst-match-list', hidden: true });
+      status.onclick = () => { matchList.hidden = !matchList.hidden; status.classList.toggle('wst-open', !matchList.hidden); };
+
+      const update = () => {
+        input.placeholder = RULE_KINDS[state.kind].placeholder;
+        input.classList.toggle('wst-mono', state.kind === 'query');
+        input.classList.remove('wst-invalid');
+        preview.replaceChildren();
+        preview.className = 'wst-rule-preview';
+        let tree = null;
+        try {
+          tree = parseRuleExpression(rule.expression);
+        } catch (error) {
+          input.classList.add('wst-invalid');
+          preview.classList.add('wst-error');
+          preview.textContent = `${error.message} at character ${error.position + 1}`;
+        }
+        if (tree && state.kind !== 'query') {
+          preview.append(element('span', { textContent: 'Saved as ' }), element('code', { textContent: rule.expression }));
+        }
+
+        const matching = tree ? pages.filter((entry) => evaluate(tree, entry.page)) : [];
+        const hasWorkspace = Boolean(workspaceById(workspaces, rule.workspaceId));
+        status.disabled = !matching.length;
+        status.classList.remove('wst-warning');
+        if (!rule.expression.trim()) {
+          status.textContent = state.kind === 'site' ? 'Type a site, like youtube.com' : 'Type something to match';
+        } else if (!hasWorkspace) {
+          status.textContent = 'Choose a workspace';
+          status.classList.add('wst-warning');
+        } else {
+          status.textContent = `Matches ${plural(matching.length, 'open tab')}`;
+        }
+        card.classList.toggle('wst-incomplete', !tree || !hasWorkspace);
+        matchList.replaceChildren(...matching.slice(0, 10).map((entry) => tabLine(entry.tab)));
+        if (matching.length > 10) matchList.append(element('p', { className: 'wst-hint', textContent: `and ${matching.length - 10} more` }));
+        if (!matching.length) { matchList.hidden = true; status.classList.remove('wst-open'); }
+      };
+
+      input.oninput = () => {
+        if (state.kind === 'query') {
+          rule.expression = input.value;
+          state.lastQuery = input.value;
+        } else {
+          state.values = splitValues(input.value);
+          rule.expression = buildExpression(state.kind, state.values);
+        }
+        update();
+        commit();
+      };
+
+      const kindSelect = selectBox(
+        Object.entries(RULE_KINDS).map(([value, kind]) => ({ value, label: kind.label })),
+        state.kind,
+        (newKind) => {
+          if (newKind === 'query') {
+            input.value = rule.expression;
+          } else {
+            if (state.kind === 'query') {
+              const described = describeExpression(rule.expression);
+              state.values = described.kind === 'query' ? [] : described.values;
+            }
+            rule.expression = buildExpression(newKind, state.values);
+            input.value = state.values.join(', ');
+          }
+          state.kind = newKind;
+          update();
+          commit();
+          input.focus();
+        },
+        { className: 'wst-kind' },
+      );
+
+      const workspaceSelect = selectBox(workspaceOptions(workspaces), rule.workspaceId === undefined ? '' : String(rule.workspaceId), (value) => {
+        rule.workspaceId = workspaceById(workspaces, value)?.id;
+        update();
+        commit();
+      }, { placeholder: 'Choose workspace…', className: 'wst-target' });
+
+      const move = (offset) => {
+        const other = index + offset;
+        [rules[index], rules[other]] = [rules[other], rules[index]];
+        [states[index], states[other]] = [states[other], states[index]];
+        saveRules(rules);
+        renderList();
+        list.children[other]?.querySelector('input')?.focus();
+      };
+      const upButton = iconButton('up', 'Move up: rules higher in the list win', () => move(-1));
+      const downButton = iconButton('down', 'Move down', () => move(1));
+      const deleteButton = iconButton('trash', 'Delete rule', () => {
+        const [removed] = rules.splice(index, 1);
+        const [removedState] = states.splice(index, 1);
+        commit();
+        renderList();
+        flashHost.replaceChildren(notice('Rule deleted.', [button('Undo', () => {
+          rules.splice(index, 0, removed);
+          states.splice(index, 0, removedState);
+          commit();
+          renderList();
+          flashHost.replaceChildren();
+        }, { variant: 'wst-link' })]));
+      });
+      upButton.disabled = index === 0;
+      downButton.disabled = index === rules.length - 1;
+
+      card.append(
+        element('div', { className: 'wst-rule-number', textContent: String(index + 1), title: 'Rules are checked top to bottom; the first match wins.' }),
+        element('div', { className: 'wst-rule-main' }, [
+          element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'When' }), kindSelect, input]),
+          element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'move to' }), workspaceSelect, status]),
+          preview,
+          matchList,
+        ]),
+        element('div', { className: 'wst-rule-tools' }, [upButton, downButton, deleteButton]),
+      );
+      update();
+      return card;
+    }
+
+    renderSuggestions();
+    renderList();
+
+    showView(popup, {
+      title: 'Rules',
+      onBack: () => renderMain(popup),
+      wide: true,
+      body: [
+        flashHost,
+        element('details', { className: 'wst-help' }, [
+          element('summary', { textContent: 'How rules work' }),
+          element('ul', {}, [
+            element('li', { textContent: 'A rule sends tabs from a site (or with a word in their address or title) to a workspace.' }),
+            element('li', { textContent: 'Nothing moves on its own: press Sort tabs to move open tabs that match.' }),
+            element('li', { textContent: 'Separate several sites or words with commas. Subdomains count too: youtube.com covers m.youtube.com.' }),
+            element('li', { textContent: 'Rules are checked top to bottom and the first match wins, so put specific rules above general ones.' }),
+            element('li', { textContent: 'Changes save as you type.' }),
+          ]),
+          element('details', { className: 'wst-syntax' }, [
+            element('summary', { textContent: 'Advanced query syntax' }),
+            element('pre', { textContent: SYNTAX_HELP }),
+          ]),
+        ]),
+        suggestionsHost,
+        section('Your rules', [list]),
+      ],
+      footer: [
+        button('New rule', () => {
+          rules.push({ workspaceId: undefined, expression: '' });
+          states.push({ kind: 'site', values: [], lastQuery: '' });
+          commit();
+          renderList();
+          list.lastElementChild?.querySelector('input')?.focus();
+          list.lastElementChild?.scrollIntoView({ block: 'nearest' });
+        }, { iconName: 'plus', variant: 'wst-start' }),
+        button('Sort tabs now…', () => renderSortPreview(popup, { onBack: () => renderRules(popup) }), { variant: 'wst-primary' }),
+      ],
+    });
+
+    if (focusIndex !== undefined) {
+      const card = list.children[focusIndex];
+      card?.classList.add('wst-highlight');
+      card?.scrollIntoView({ block: 'nearest' });
+      card?.querySelector('input')?.focus();
+    }
   }
 
   // ---- Popup + toolbar button --------------------------------------------
+  // The popup lives inside #browser so it inherits Vivaldi's theme variables, fonts and
+  // .theme-dark/.theme-light classes, like the built-in Workspaces popup.
   function togglePopup(anchor) {
     const existing = document.getElementById(POPUP_ID);
     if (existing) { existing.remove(); return; }
-    const popup = element('div', { id: POPUP_ID });
+    const popup = element('div', { id: POPUP_ID, className: 'wst-popup', tabIndex: -1 });
+    popup.setAttribute('role', 'dialog');
+    popup.setAttribute('aria-label', 'Workspace Tools');
     const rect = anchor.getBoundingClientRect();
-    popup.style.right = `${Math.max(4, window.innerWidth - rect.right)}px`;
+    popup.style.right = `${Math.max(6, window.innerWidth - rect.right)}px`;
     if (rect.top > window.innerHeight / 2) {
-      popup.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+      popup.style.bottom = `${window.innerHeight - rect.top + 6}px`;
       popup.style.maxHeight = `${rect.top - 12}px`;
     } else {
-      popup.style.top = `${rect.bottom + 4}px`;
+      popup.style.top = `${rect.bottom + 6}px`;
       popup.style.maxHeight = `${window.innerHeight - rect.bottom - 12}px`;
     }
-    document.body.append(popup);
+    (document.getElementById('browser') ?? document.body).append(popup);
     renderMain(popup);
   }
 
@@ -620,63 +1147,180 @@
   });
 
   // Vivaldi's React UI re-renders toolbars, so re-attach whenever the button disappears.
-  // Until the address bar toolbar exists the button floats bottom-right.
+  // In the address bar it uses Vivaldi's own .button-toolbar markup, so it picks up the
+  // native size, hover and theme. Until that toolbar exists the button floats bottom-right.
   function mountButton() {
     const toolbar = document.querySelector('.toolbar-mainbar');
-    let toolbarButton = document.getElementById(BUTTON_ID);
-    if (toolbarButton && (toolbarButton.classList.contains('wst-in-toolbar') || !toolbar)) return;
-    if (!toolbarButton) {
-      toolbarButton = element('button', { id: BUTTON_ID, title: 'Workspace tools' });
-      // Static markup only; nothing user- or page-supplied goes through innerHTML.
-      toolbarButton.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1"/><rect x="9" y="1" width="6" height="6" rx="1"/><rect x="1" y="9" width="6" height="6" rx="1"/><rect x="9" y="9" width="6" height="6" rx="1" opacity=".5"/></svg>';
+    let wrapper = document.getElementById(BUTTON_ID);
+    if (wrapper && (wrapper.classList.contains('wst-in-toolbar') || !toolbar)) return;
+    if (!wrapper) {
+      const toolbarButton = element('button', { type: 'button', title: 'Workspace Tools', className: 'ToolbarButton-Button' });
+      toolbarButton.setAttribute('aria-label', 'Workspace Tools');
+      toolbarButton.append(icon('app', 'button-icon'));
       toolbarButton.addEventListener('click', (event) => { event.stopPropagation(); togglePopup(toolbarButton); });
+      wrapper = element('div', { id: BUTTON_ID }, [toolbarButton]);
     }
-    toolbarButton.className = toolbar ? 'wst-in-toolbar' : 'wst-floating';
-    (toolbar ?? document.body).append(toolbarButton);
+    wrapper.className = toolbar ? 'button-toolbar wst-in-toolbar' : 'button-toolbar wst-floating';
+    (toolbar ?? document.body).append(wrapper);
   }
 
+  // Values mirror Vivaldi 8.3's common.css (WorkspacePopup, dialog-footer, FormButton,
+  // inputs) and use its theme variables, so the popup follows the active theme.
+  const P = `#${POPUP_ID}`;
   const style = element('style', { textContent: `
-    #${BUTTON_ID} { display: flex; align-items: center; justify-content: center; border: 0; background: transparent;
-      color: var(--colorFg, inherit); border-radius: var(--radius, 4px); cursor: pointer; }
-    #${BUTTON_ID}.wst-in-toolbar { width: 34px; height: 28px; align-self: center; }
-    #${BUTTON_ID}:hover { background: var(--colorBgDark, rgba(127,127,127,.2)); }
-    #${BUTTON_ID}.wst-floating { position: fixed; right: 12px; bottom: 12px; width: 32px; height: 32px; z-index: 99999;
-      background: var(--colorBg, #333); box-shadow: 0 2px 8px rgba(0,0,0,.4); }
-    #${POPUP_ID} { position: fixed; z-index: 100000; width: 380px; overflow-y: auto; padding: 8px; box-sizing: border-box;
-      background: var(--colorBg, #2b2b2b); color: var(--colorFg, #eee); border: 1px solid var(--colorBorder, #555);
-      border-radius: var(--radius, 6px); box-shadow: 0 6px 24px rgba(0,0,0,.45); font: 13px system-ui, sans-serif; }
-    #${POPUP_ID}.wst-wide-popup { width: min(760px, calc(100vw - 16px)); }
-    #${POPUP_ID} .wst-title { font-weight: 600; margin: 2px 4px 8px; }
-    #${POPUP_ID} .wst-separator { height: 1px; background: var(--colorBorder, #555); margin: 8px 0; }
-    #${POPUP_ID} .wst-split { display: flex; gap: 4px; margin-bottom: 4px; }
-    #${POPUP_ID} .wst-grow { flex: 1; }
-    #${POPUP_ID} .wst-row { display: grid; grid-template-columns: 1fr auto auto auto; gap: 6px; align-items: center; padding: 3px 4px; }
-    #${POPUP_ID} .wst-count, #${POPUP_ID} .wst-status { opacity: .7; font-variant-numeric: tabular-nums; }
-    #${POPUP_ID} .wst-action, #${POPUP_ID} select, #${POPUP_ID} input { padding: 3px 8px; border-radius: var(--radius, 4px);
-      border: 1px solid var(--colorBorder, #555); background: var(--colorBgLight, transparent); color: inherit; font: inherit; }
-    #${POPUP_ID} .wst-action { cursor: pointer; }
-    #${POPUP_ID} .wst-action:disabled { opacity: .4; cursor: default; }
-    #${POPUP_ID} .wst-wide { width: 100%; }
-    #${POPUP_ID} .wst-icon { padding: 3px 6px; min-width: 26px; }
-    #${POPUP_ID} .wst-primary { background: var(--colorHighlightBg, #3a6ea5); color: var(--colorHighlightFg, #fff); border-color: transparent; }
-    #${POPUP_ID} .wst-list { max-height: 50vh; overflow-y: auto; margin-bottom: 8px; }
-    #${POPUP_ID} .wst-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 2px 4px; }
-    #${POPUP_ID} .wst-actions { display: flex; justify-content: flex-end; gap: 6px; }
-    #${POPUP_ID} .wst-left { margin-right: auto; }
-    #${POPUP_ID} .wst-help { margin: 0 4px 8px; }
-    #${POPUP_ID} .wst-help summary { cursor: pointer; opacity: .8; }
-    #${POPUP_ID} .wst-help pre { margin: 6px 0 0; padding: 8px; font: 12px ui-monospace, Consolas, monospace; white-space: pre-wrap;
+    #${BUTTON_ID}.wst-floating { position: fixed; right: 12px; bottom: 12px; z-index: 99999; }
+    #${BUTTON_ID}.wst-floating > button { width: 34px; height: 34px; border: 0; border-radius: var(--radius, 4px);
+      display: flex; align-items: center; justify-content: center; color: var(--colorFg, #eee);
+      background: var(--colorBg, #333); box-shadow: 0 0 0 1px rgba(0,0,0,.1), 0 3px 10px rgba(0,0,0,.3); cursor: pointer; }
+    #${BUTTON_ID} .wst-glyph { display: flex; }
+
+    ${P} { position: fixed; z-index: 1000; display: flex; flex-direction: column; width: 360px; max-width: calc(100vw - 12px);
+      color: var(--colorFg, #eee); background-color: var(--colorBgIntense, #2b2b2b); border-radius: var(--radiusCap, var(--radius, 6px));
+      box-shadow: 0 0 0 1px rgba(0,0,0,.1), 0 3px 10px rgba(0,0,0,.3); overflow: hidden; font-size: 13px; line-height: 1.3;
+      animation: wst-in 120ms ease-out; }
+    .theme-dark ${P} { background-color: var(--colorBgDark, #222); }
+    ${P}.wst-wide { width: 600px; }
+    ${P}:focus-visible { outline: none; }
+    @keyframes wst-in { from { opacity: 0; transform: translateY(-4px); } }
+    ${P} *, ${P} *::before, ${P} *::after { box-sizing: border-box; }
+    ${P} :focus-visible { outline: 2px solid var(--colorHighlightBg, #3d78e0); outline-offset: -1px; }
+    ${P} p { margin: 0; }
+    ${P} .wst-glyph { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; }
+    ${P} .wst-glyph svg { display: block; }
+
+    ${P} .wst-header { display: flex; align-items: center; gap: 6px; padding: 9px 12px 6px; flex: 0 0 auto; }
+    ${P} .wst-header h2 { margin: 0; font-size: 14px; font-weight: 600; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    ${P} .wst-header-icon { width: 24px; height: 24px; color: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-body { flex: 1 1 auto; overflow-y: auto; padding: 0 6px 6px; }
+    ${P} .wst-footer { display: flex; justify-content: flex-end; gap: 6px; padding: 12px; flex: 0 0 auto;
+      background-color: var(--colorBg, #2b2b2b); border-top: 1px solid var(--colorBgDark, #222); }
+    ${P} .wst-footer .wst-start { margin-right: auto; }
+
+    ${P} .wst-section { margin-top: 6px; }
+    ${P} .wst-section-title { display: flex; align-items: center; gap: 6px; margin: 12px 6px 6px; font-size: 11.5px; font-weight: 600;
+      color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-destination { color: var(--colorFg, #eee); font-size: 13px; }
+    ${P} .wst-hint, ${P} .wst-item-detail { font-size: 11.5px; color: var(--colorFgFadedMost, rgba(255,255,255,.5)); }
+    ${P} .wst-section > .wst-hint { margin: -2px 6px 6px; }
+    ${P} .wst-label { color: var(--colorFgFaded, rgba(255,255,255,.7)); white-space: nowrap; }
+
+    /* Rows: same geometry as .WorkspacePopup-Items .workspace-item-wrapper */
+    ${P} .wst-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px; border: 0; border-radius: var(--radius, 4px);
+      background: transparent; color: inherit; font: inherit; text-align: left; }
+    ${P} .wst-menu-row { cursor: pointer; }
+    ${P} .wst-menu-row:hover:not(:disabled), ${P} .wst-workspace:hover { background-color: var(--colorBg, rgba(255,255,255,.06)); }
+    ${P} .wst-menu-row:disabled { opacity: .5; cursor: default; }
+    ${P} .wst-item-icon, ${P} .wst-avatar { width: 28px; height: 28px; border-radius: var(--radius, 4px); color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-avatar { display: inline-flex; align-items: center; justify-content: center; font-size: 16px; font-family: emoji; flex: 0 0 auto; }
+    ${P} .wst-item-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
+    ${P} .wst-item-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    ${P} .wst-item-chevron { color: var(--colorFgFadedMost, rgba(255,255,255,.5)); }
+    ${P} .wst-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--radiusRound, 9px); font-size: 11px; font-weight: 600;
+      display: inline-flex; align-items: center; justify-content: center;
+      color: var(--colorHighlightFg, #fff); background: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-current .wst-item-title { font-weight: 600; }
+    ${P} .wst-current .wst-avatar { color: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-controls { display: flex; gap: 2px; }
+
+    /* Buttons: .FormButton look; primary is Vivaldi's outlined highlight button */
+    ${P} .wst-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 12px;
+      flex: 0 0 auto; border: 1px solid var(--colorBorder, #555); border-radius: var(--radius, 4px); color: var(--colorFg, #eee); font: inherit;
+      white-space: nowrap; cursor: pointer; user-select: none;
+      background-image: linear-gradient(var(--colorBgLightIntense, #3a3a3a), var(--colorBgDark, #2a2a2a)); }
+    ${P} .wst-button:hover:not(:disabled) { background-image: linear-gradient(var(--colorBg, #333), var(--colorBg, #333)); }
+    ${P} .wst-button:active:not(:disabled) { background-image: linear-gradient(var(--colorBgDark, #222), var(--colorBgDark, #222)); }
+    ${P} .wst-button:disabled { opacity: .65; pointer-events: none; }
+    ${P} .wst-button.wst-primary { color: var(--colorHighlightBg, #3d78e0); border-color: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-button.wst-primary:hover:not(:disabled) { color: var(--colorHighlightFg, #fff); background: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-button.wst-danger { color: var(--colorErrorBg, #e5484d); border-color: var(--colorErrorBg, #e5484d); }
+    ${P} .wst-button.wst-danger:hover:not(:disabled) { color: var(--colorErrorFg, #fff); background: var(--colorErrorBg, #e5484d); }
+    ${P} .wst-icon-button { width: 26px; height: 26px; padding: 0; border-color: transparent; background: transparent;
+      color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-icon-button:hover:not(:disabled) { background: var(--colorBgDark, rgba(0,0,0,.2)); color: var(--colorFg, #eee); }
+    .theme-dark ${P} .wst-icon-button:hover:not(:disabled) { background: var(--colorBgLighter, rgba(255,255,255,.08)); }
+    ${P} .wst-icon-button:disabled { opacity: .35; }
+    ${P} .wst-link { height: auto; padding: 0 2px; border: 0; background: none; color: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-link:hover:not(:disabled) { background: none; text-decoration: underline; }
+
+    /* Fields: Vivaldi's 28px inputs and selects */
+    ${P} input[type=text] { height: 28px; min-width: 0; padding: 0 max(6px, var(--radiusCap, 6px)); font: inherit; color: var(--colorFg, #eee);
+      background-color: var(--colorBgIntense, #1e1e1e); border: 1px solid var(--colorBorder, #555); border-radius: var(--radius, 4px);
+      box-shadow: 0 1px 2px rgba(0,0,0,.1) inset; }
+    ${P} input[type=text]:focus { outline: 2px solid var(--colorHighlightBg, #3d78e0); outline-offset: -1px; border-color: transparent; }
+    ${P} input::placeholder { color: inherit; opacity: .5; }
+    ${P} input.wst-mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    ${P} input.wst-invalid { border-color: var(--colorErrorBg, #e5484d); }
+    ${P} .wst-select { position: relative; display: inline-flex; min-width: 0; flex: 0 1 auto; }
+    ${P} .wst-select select { appearance: none; width: 100%; height: 28px; padding: 0 26px 0 max(6px, var(--radiusCap, 6px)); font: inherit;
+      color: var(--colorFg, #eee); background-color: var(--colorBgIntense, #1e1e1e); border: 1px solid var(--colorBorder, #555);
+      border-radius: var(--radius, 4px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
+    ${P} .wst-select::after { content: ''; position: absolute; right: 6px; top: 6px; width: 16px; height: 16px; pointer-events: none;
+      background-color: currentColor; opacity: .7;
+      -webkit-mask: url('data:image/svg+xml,<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path d="M8.5 11 4.866 7.366A.8.8 0 0 1 5.43 6h6.138a.8.8 0 0 1 .565 1.366L8.5 11Z"/></svg>') center / 16px no-repeat; }
+    .theme-dark ${P} .wst-select select, .theme-dark ${P} input[type=text] { background-color: var(--colorBg, #2b2b2b); }
+
+    /* Current-site card */
+    ${P} .wst-card { display: flex; flex-direction: column; gap: 9px; margin: 0 0 6px; padding: 12px; border-radius: var(--radius, 4px);
+      background-color: var(--colorBg, rgba(255,255,255,.06)); }
+    ${P} .wst-card-muted { flex-direction: row; align-items: center; color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-card-head { display: flex; align-items: center; gap: 9px; }
+    ${P} .wst-card-title { display: flex; flex-direction: column; min-width: 0; }
+    ${P} .wst-card-title strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    ${P} .wst-favicon { width: 16px; height: 16px; flex: 0 0 16px; color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-quick { display: flex; flex-direction: column; gap: 6px; }
+    ${P} .wst-quick > .wst-select { width: 100%; }
+    ${P} .wst-quick-row { display: flex; align-items: center; gap: 6px; }
+    ${P} .wst-quick-row .wst-select { flex: 1 1 auto; }
+    ${P} .wst-suggestion .wst-quick-row { flex: 0 0 230px; }
+    ${P} .wst-covered { display: flex; align-items: center; gap: 6px; }
+    ${P} .wst-ok { color: var(--colorSuccessBg, #3fb950); }
+
+    ${P} .wst-notice { display: flex; align-items: center; gap: 9px; margin: 0 0 6px; padding: 9px 12px; border-radius: var(--radius, 4px);
+      background-color: var(--colorHighlightBgAlpha, rgba(61,120,224,.2)); }
+    ${P} .wst-notice.wst-success { background-color: color-mix(in srgb, var(--colorSuccessBg, #3fb950) 18%, transparent); }
+    ${P} .wst-notice-text { flex: 1; }
+
+    ${P} .wst-empty { display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 18px 12px; text-align: center;
+      color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-tab-line { display: flex; align-items: center; gap: 9px; padding: 4px 6px; border-radius: var(--radius, 4px); min-width: 0; }
+    ${P} .wst-tab-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+    /* Rules */
+    ${P} .wst-help { margin: 0 6px; padding: 9px 12px; border-radius: var(--radius, 4px); background-color: var(--colorBg, rgba(255,255,255,.06)); }
+    ${P} .wst-help summary { cursor: pointer; font-weight: 600; }
+    ${P} .wst-help ul { margin: 6px 0 0; padding-left: 18px; color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-help li { margin: 3px 0; }
+    ${P} .wst-syntax { margin-top: 6px; }
+    ${P} .wst-syntax summary { font-weight: 400; color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-syntax pre { margin: 6px 0 0; padding: 9px; font: 12px ui-monospace, Consolas, monospace; white-space: pre-wrap;
       background: var(--colorBgDark, rgba(0,0,0,.2)); border-radius: var(--radius, 4px); }
-    #${POPUP_ID} .wst-rules { max-height: 50vh; overflow-y: auto; margin-bottom: 8px; }
-    #${POPUP_ID} .wst-rule { padding: 3px 4px; }
-    #${POPUP_ID} .wst-rule-row { display: grid; grid-template-columns: 130px 1fr 56px auto auto auto; gap: 4px; align-items: center; }
-    #${POPUP_ID} .wst-expression { font-family: ui-monospace, Consolas, monospace; min-width: 0; }
-    #${POPUP_ID} .wst-invalid { border-color: #d9534f; }
-    #${POPUP_ID} .wst-error { color: #e8726f; font-size: 12px; margin: 2px 0 0 134px; }
-    #${POPUP_ID} .wst-error:empty { display: none; }
-    #${POPUP_ID} .wst-message { color: #e8726f; margin: 0 4px 8px; }
-    #${POPUP_ID} .wst-message:empty { display: none; }
-    #${POPUP_ID} .wst-empty { opacity: .6; padding: 6px 4px; }
+    ${P} .wst-rule-list { display: flex; flex-direction: column; gap: 6px; }
+    ${P} .wst-rule { display: flex; gap: 9px; padding: 9px; border-radius: var(--radius, 4px); background-color: var(--colorBg, rgba(255,255,255,.06));
+      border: 1px solid transparent; transition: border-color 300ms; }
+    ${P} .wst-rule.wst-highlight { border-color: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-rule.wst-incomplete .wst-rule-number { background: transparent; color: var(--colorFgFadedMost, rgba(255,255,255,.5));
+      box-shadow: inset 0 0 0 1px var(--colorBorder, #555); }
+    ${P} .wst-rule-number { flex: 0 0 22px; height: 22px; margin-top: 3px; border-radius: var(--radiusRound, 11px); font-size: 11.5px; font-weight: 600;
+      display: flex; align-items: center; justify-content: center; color: var(--colorHighlightFg, #fff); background: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-rule-main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    ${P} .wst-rule-line { display: grid; grid-template-columns: 52px 150px 1fr; gap: 6px; align-items: center; }
+    ${P} .wst-rule-line .wst-label { text-align: right; }
+    ${P} .wst-rule-line .wst-select { width: 100%; }
+    ${P} .wst-rule-tools { display: flex; flex-direction: column; gap: 0; }
+    ${P} .wst-rule-preview { padding-left: 58px; font-size: 11.5px; color: var(--colorFgFadedMost, rgba(255,255,255,.5)); }
+    ${P} .wst-rule-preview:empty { display: none; }
+    ${P} .wst-rule-preview code { font: 11.5px ui-monospace, Consolas, monospace; }
+    ${P} .wst-rule-preview.wst-error { color: var(--colorErrorBg, #e5484d); }
+    ${P} .wst-match { justify-self: start; border: 0; padding: 2px 6px; border-radius: var(--radius, 4px); background: none; font: inherit;
+      font-size: 11.5px; color: var(--colorFgFaded, rgba(255,255,255,.7)); cursor: pointer; }
+    ${P} .wst-match:hover:not(:disabled) { background: var(--colorBgDark, rgba(0,0,0,.2)); }
+    ${P} .wst-match:not(:disabled)::after { content: ' ▸'; }
+    ${P} .wst-match.wst-open::after { content: ' ▾'; }
+    ${P} .wst-match:disabled { cursor: default; }
+    ${P} .wst-match.wst-warning { color: var(--colorWarningBg, #d29922); }
+    ${P} .wst-match-list { margin-left: 52px; padding: 3px; border-radius: var(--radius, 4px); background: var(--colorBgDark, rgba(0,0,0,.15)); }
+    .theme-dark ${P} .wst-match-list { background: var(--colorBgDarker, rgba(0,0,0,.25)); }
+    ${P} .wst-match-list .wst-hint { padding: 2px 6px; }
   ` });
   document.head.append(style);
 
