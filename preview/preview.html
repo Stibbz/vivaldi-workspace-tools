@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<!--
+  Preview of the Workspace Tools UI outside Vivaldi: a stand-in browser window with
+  Vivaldi-style theme variables and mocked vivaldi.* / chrome.tabs APIs.
+  Open this file directly in any browser. Nothing here touches real tabs.
+  ?theme=light switches the theme, ?open=0 leaves the popup closed, ?icons=svg uses
+  Vivaldi-style SVG workspace icons instead of emoji.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Workspace Tools preview</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { background: #101012; display: flex; flex-direction: column; font-family: 'Segoe UI', system-ui, sans-serif; }
+  .demo-bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; color: #bbb; font-size: 13px; }
+  .demo-bar button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid #444; background: #222; color: #eee; cursor: pointer; }
+  .demo-bar button[aria-pressed=true] { border-color: #5b8cff; color: #fff; }
+  .demo-bar .spacer { flex: 1; }
+  #app { flex: 1; display: flex; font-size: 13px; line-height: 1.3; min-height: 640px; }
+
+  /* Theme variables, roughly Vivaldi's built-in Dark and Light themes. */
+  #browser { flex: 1; display: flex; flex-direction: column; overflow: hidden; margin: 0 12px 12px; border-radius: 10px;
+    color: var(--colorFg); background: var(--colorBgDark); box-shadow: 0 0 0 1px rgba(0,0,0,.4);
+    --radius: 6px; --radiusCap: 6px; --radiusHalf: 3px; --radiusRound: 999px; }
+  #browser.theme-dark { --colorBg: #33363b; --colorBgDark: #26282c; --colorBgDarker: #1d1f22; --colorBgIntense: #2c2f33; --colorBgLight: #3d4046;
+    --colorBgLighter: #464a50; --colorBgLightIntense: #41454b; --colorFg: #ffffff; --colorFgFaded: rgba(255,255,255,.78);
+    --colorFgFadedMore: rgba(255,255,255,.62); --colorFgFadedMost: rgba(255,255,255,.5); --colorBorder: #4c5057;
+    --colorHighlightBg: #5b8cff; --colorHighlightFg: #ffffff; --colorHighlightBgAlpha: rgba(91,140,255,.22);
+    --colorErrorBg: #f0545a; --colorErrorFg: #fff; --colorSuccessBg: #3fb27f; --colorWarningBg: #e0a040; }
+  #browser.theme-light { --colorBg: #f3f4f6; --colorBgDark: #e3e5e8; --colorBgDarker: #d6d9dd; --colorBgIntense: #ffffff; --colorBgLight: #ffffff;
+    --colorBgLighter: #ffffff; --colorBgLightIntense: #ffffff; --colorFg: #1f2328; --colorFgFaded: rgba(31,35,40,.75);
+    --colorFgFadedMore: rgba(31,35,40,.6); --colorFgFadedMost: rgba(31,35,40,.5); --colorBorder: #c9cdd2;
+    --colorHighlightBg: #2f6fdf; --colorHighlightFg: #ffffff; --colorHighlightBgAlpha: rgba(47,111,223,.15);
+    --colorErrorBg: #d43c43; --colorErrorFg: #fff; --colorSuccessBg: #1f8f5f; --colorWarningBg: #b7791f; }
+  #browser button, #browser input, #browser select { font-family: 'Segoe UI', system-ui, sans-serif; }
+
+  /* Minimal stand-ins for Vivaldi's chrome. */
+  .tabbar { display: flex; gap: 2px; padding: 6px 6px 0; background: var(--colorBgDark); }
+  .tab { display: flex; align-items: center; gap: 6px; width: 170px; padding: 6px 10px; border-radius: 6px 6px 0 0; font-size: 12px;
+    color: var(--colorFgFaded); overflow: hidden; white-space: nowrap; }
+  .tab span { overflow: hidden; text-overflow: ellipsis; }
+  .tab.active { background: var(--colorBg); color: var(--colorFg); }
+  .tab img { width: 14px; height: 14px; }
+  .tabbar { align-items: center; }
+  .tabbar .tabs { display: flex; gap: 2px; align-self: flex-end; min-width: 0; }
+  /* Stand-in for Vivaldi's workspace button and popup (hidden by the mod). */
+  .button-toolbar.tabbar-workspace-button { height: 30px; margin: 0 3px 4px; position: relative; display: flex; }
+  .button-toolbar.tabbar-workspace-button > button { display: flex; align-items: center; gap: 6px; padding: 0 8px; border: 0; border-radius: 3px;
+    background: transparent; color: inherit; font: inherit; }
+  .button-popup { position: absolute; top: 34px; left: 0; z-index: 10; width: 250px; background: var(--colorBgLight); border-radius: 6px;
+    box-shadow: 0 0 0 1px rgba(0,0,0,.1), 0 3px 10px rgba(0,0,0,.3); }
+  .WorkspacePopup-Items { padding: 6px; }
+  .workspace-item-wrapper { display: flex; gap: 6px; align-items: center; width: 100%; padding: 6px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: left; }
+  .workspace-item-wrapper:hover { background: var(--colorBg); }
+  .workspace-item-wrapper .title p { margin: 0; }
+  .workspace-item-wrapper .tab-count { font-size: 11.5px; opacity: .6; }
+  .toolbar.toolbar-mainbar { display: flex; align-items: center; gap: 2px; padding: 3px 6px; background: var(--colorBg);
+    border-bottom: 1px solid var(--colorBgDark); }
+  .toolbar-mainbar > .button-toolbar > button { display: flex; align-items: center; justify-content: center; min-width: 34px; height: 34px; padding: 0;
+    border: 0; border-radius: var(--radius); background: transparent; color: inherit; fill: currentColor; cursor: pointer; }
+  .toolbar-mainbar > .button-toolbar > button:hover { background-color: var(--colorBgDark); }
+  .UrlBar { flex: 1; height: 28px; margin: 0 6px; display: flex; align-items: center; padding: 0 10px; border-radius: var(--radius);
+    background: var(--colorBgIntense); color: var(--colorFgFaded); font-size: 13px; border: 1px solid var(--colorBorder); }
+  .webview { flex: 1; display: flex; align-items: center; justify-content: center; background: var(--colorBgLight); color: var(--colorFgFadedMost); font-size: 15px; }
+</style>
+</head>
+<body>
+<div class="demo-bar">
+  <strong style="color:#eee">Workspace Tools preview</strong>
+  <span>Mock data, nothing real is changed.</span>
+  <span class="spacer"></span>
+  <button id="theme-dark" aria-pressed="true">Dark theme</button>
+  <button id="theme-light" aria-pressed="false">Light theme</button>
+  <button id="reset">Reset demo</button>
+</div>
+<div id="app">
+  <div id="browser" class="theme-dark win tabs-top">
+    <div class="tabbar" id="tabbar"></div>
+    <div class="toolbar toolbar-mainbar">
+      <div class="button-toolbar"><button title="Back"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button></div>
+      <div class="button-toolbar"><button title="Forward"><svg width="16" height="16" viewBox="0 0 16 16"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button></div>
+      <div class="button-toolbar"><button title="Reload"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button></div>
+      <div class="UrlBar" id="urlbar"></div>
+    </div>
+    <div class="webview" id="webview"></div>
+  </div>
+</div>
+
+<script>
+// ---- Mock Vivaldi environment -------------------------------------------------
+(() => {
+  const params = new URLSearchParams(location.search);
+  // Some sandboxes block localStorage; fall back to memory so the mod still works.
+  try { localStorage.getItem('x'); } catch {
+    const memory = new Map();
+    Object.defineProperty(window, 'localStorage', { value: {
+      getItem: (key) => (memory.has(key) ? memory.get(key) : null),
+      setItem: (key, value) => memory.set(key, String(value)),
+      removeItem: (key) => memory.delete(key),
+    } });
+  }
+
+  const letterIcon = (letter, color) => 'data:image/svg+xml,' + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="${color}"/>` +
+    `<text x="8" y="12" font-family="Segoe UI,Arial" font-size="11" font-weight="700" fill="#fff" text-anchor="middle">${letter}</text></svg>`);
+
+  const WORKSPACES = [
+    { id: 101, name: 'Work', emoji: '💼', icon: '<svg viewBox="0 0 16 16"><path d="M5 3V2h6v1h3v10H2V3h3Zm1 0h4V2.9H6V3Z"/></svg>' },
+    { id: 102, name: 'Media', emoji: '🎬', icon: '<svg viewBox="0 0 16 16"><path d="M4 2.5v11l10-5.5L4 2.5Z"/></svg>' },
+    { id: 103, name: 'Research', emoji: '🔬', icon: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="black" stroke-width="2"/><path d="m10 10 4 4" stroke="black" stroke-width="2"/></svg>' },
+    { id: 104, name: 'Personal', emoji: '🏠', icon: '<svg viewBox="0 0 16 16"><path d="M8 1.5 1.5 7.5H3.5V14h3.5v-4h2v4h3.5V7.5h2L8 1.5Z"/></svg>' },
+  ];
+  // Vivaldi uses the emoji when one is set, otherwise the icon.
+  if (params.get('icons') === 'svg') for (const workspace of WORKSPACES) delete workspace.emoji;
+  const TAB_SEED = [
+    ['https://www.figma.com/file/k2/Dashboard-redesign', 'Dashboard redesign – Figma', 'F', '#a259ff', 101, true],
+    ['https://github.com/stibbz/vivaldi-workspace-tools', 'stibbz/vivaldi-workspace-tools', 'G', '#24292f', 101],
+    ['https://github.com/stibbz/vivaldi-workspace-tools/pulls', 'Pull requests · stibbz/vivaldi-workspace-tools', 'G', '#24292f', 102],
+    ['https://www.figma.com/file/x9/Icons', 'Icons – Figma', 'F', '#a259ff', 103],
+    ['https://mail.google.com/mail/u/0/#inbox', 'Inbox (3) – Gmail', 'M', '#ea4335', 101],
+    ['https://www.youtube.com/watch?v=abc', 'Lo-fi beats to code to – YouTube', 'Y', '#ff0000', 101],
+    ['https://www.youtube.com/watch?v=def', 'Vivaldi 8.3 tips and tricks – YouTube', 'Y', '#ff0000', 102],
+    ['https://youtu.be/xyz', 'Conference keynote – YouTube', 'Y', '#ff0000', 104],
+    ['https://open.spotify.com/playlist/1', 'Focus playlist – Spotify', 'S', '#1db954', 101],
+    ['https://open.spotify.com/album/2', 'New album – Spotify', 'S', '#1db954', 104],
+    ['https://en.wikipedia.org/wiki/Tab_(interface)', 'Tab (interface) – Wikipedia', 'W', '#636466', 103],
+    ['https://forum.vivaldi.net/topic/1234', 'Workspace rules for existing tabs? | Vivaldi Forum', 'V', '#ef3939', 103],
+    ['https://www.reddit.com/r/vivaldibrowser/', 'r/vivaldibrowser', 'R', '#ff4500', 104],
+    ['https://www.reddit.com/r/vivaldibrowser/', 'r/vivaldibrowser', 'R', '#ff4500', 104],
+    ['https://docs.google.com/document/d/1/edit', 'Q1 planning – Google Docs', 'D', '#4285f4', 101],
+  ];
+  const RULE_SEED = [
+    { workspaceId: 102, expression: 'site:youtube.com OR site:youtu.be' },
+    { workspaceId: 101, expression: 'site:github.com/stibbz' },
+    { workspaceId: 103, expression: 'intitle:vivaldi -site:youtube.com' },
+  ];
+
+  let tabs;
+  function seed() {
+    tabs = TAB_SEED.map(([url, title, letter, color, workspaceId, active], index) => ({
+      id: index + 1, windowId: 1, index, url, title, active: Boolean(active), pinned: false, audible: false,
+      discarded: index % 5 === 3, status: 'complete', favIconUrl: letterIcon(letter, color), lastAccessed: Date.now() - index * 60000,
+      vivExtData: JSON.stringify({ workspaceId }),
+    }));
+    localStorage.setItem('workspace-tools.rules.v1', JSON.stringify(RULE_SEED));
+  }
+  seed();
+
+  const workspaceOf = (tab) => JSON.parse(tab.vivExtData).workspaceId;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const copy = (tab) => ({ ...tab });
+
+  const listeners = [];
+  window.vivaldi = {
+    prefs: { get: (path, callback) => callback({ value: path === 'vivaldi.workspaces.list' ? WORKSPACES : [] }) },
+    tabsPrivate: {
+      move: async ({ tabIds, workspaceId }) => {
+        for (const tab of tabs) if (tabIds.includes(tab.id)) tab.vivExtData = JSON.stringify({ workspaceId });
+        drawChrome();
+      },
+    },
+  };
+  window.chrome = {
+    tabs: {
+      query: async (filter = {}) => tabs.filter((tab) => !filter.active || tab.active).map(copy),
+      update: async (id, { active }) => {
+        if (!active) return;
+        for (const tab of tabs) tab.active = tab.id === id;
+        const tab = tabs.find((t) => t.id === id);
+        tab.lastAccessed = Date.now();
+        tab.discarded = false;
+        drawChrome();
+        listeners.forEach((listener) => listener({ tabId: id, windowId: 1 }));
+      },
+      onActivated: { addListener: (listener) => listeners.push(listener) },
+      onUpdated: { addListener: () => {} },
+      get: async (id) => { const tab = tabs.find((t) => t.id === id); if (!tab) throw new Error('No tab'); return copy(tab); },
+      discard: async (id) => { const tab = tabs.find((t) => t.id === id); if (tab) tab.discarded = true; },
+      reload: async (id) => { const tab = tabs.find((t) => t.id === id); if (tab) { tab.discarded = false; tab.status = 'loading'; await sleep(150); tab.status = 'complete'; } },
+      remove: async (ids) => { const list = [].concat(ids); tabs = tabs.filter((t) => !list.includes(t.id)); drawChrome(); },
+    },
+  };
+
+  // Vivaldi's workspace button: pointerdown toggles its popup, pointerup on an item switches.
+  const picker = document.createElement('div');
+  picker.className = 'button-toolbar workspace-popup workspace-anchor tabbar-workspace-button';
+  const pickerButton = document.createElement('button');
+  picker.append(pickerButton);
+  pickerButton.addEventListener('pointerdown', () => {
+    const open = picker.querySelector('.button-popup');
+    if (open) { open.remove(); return; }
+    const popup = document.createElement('div');
+    popup.className = 'button-popup';
+    const items = document.createElement('div');
+    items.className = 'WorkspacePopup WorkspacePopup-Items';
+    for (const workspace of WORKSPACES) {
+      const item = document.createElement('button');
+      item.className = 'workspace-item-wrapper';
+      const count = tabs.filter((tab) => workspaceOf(tab) === workspace.id).length;
+      item.innerHTML = '<div class="avatar"></div><div class="title"><p></p><p class="tab-count"></p></div>';
+      item.querySelector('.avatar').textContent = workspace.emoji ?? '▢';
+      item.querySelector('.title p').textContent = workspace.name;
+      item.querySelector('.tab-count').textContent = `${count} tabs`;
+      item.addEventListener('pointerup', (event) => {
+        if (event.button !== 0) return;
+        const candidates = tabs.filter((tab) => workspaceOf(tab) === workspace.id).sort((x, y) => y.lastAccessed - x.lastAccessed);
+        popup.remove();
+        if (candidates[0]) window.chrome.tabs.update(candidates[0].id, { active: true });
+      });
+      items.append(item);
+    }
+    popup.append(items);
+    picker.append(popup);
+  });
+  const tabStrip = document.createElement('div');
+  tabStrip.className = 'tabs';
+  document.getElementById('tabbar').append(picker, tabStrip);
+
+  function drawChrome() {
+    const active = tabs.find((tab) => tab.active);
+    const workspace = WORKSPACES.find((w) => w.id === workspaceOf(active));
+    pickerButton.textContent = workspace ? `${workspace.emoji ?? ''} ${workspace.name} ▾` : 'Workspaces ▾';
+    tabStrip.replaceChildren();
+    for (const tab of tabs.filter((t) => workspaceOf(t) === workspaceOf(active))) {
+      const node = document.createElement('div');
+      node.className = 'tab' + (tab.active ? ' active' : '');
+      const img = document.createElement('img');
+      img.src = tab.favIconUrl;
+      const label = document.createElement('span');
+      label.textContent = tab.title;
+      node.append(img, label);
+      tabStrip.append(node);
+    }
+    document.getElementById('urlbar').textContent = active.url;
+    document.getElementById('webview').textContent = active.title;
+  }
+  drawChrome();
+
+  const setTheme = (theme) => {
+    const browser = document.getElementById('browser');
+    browser.classList.toggle('theme-dark', theme === 'dark');
+    browser.classList.toggle('theme-light', theme === 'light');
+    document.getElementById('theme-dark').setAttribute('aria-pressed', theme === 'dark');
+    document.getElementById('theme-light').setAttribute('aria-pressed', theme === 'light');
+  };
+  setTheme(params.get('theme') === 'light' ? 'light' : 'dark');
+  document.getElementById('theme-dark').onclick = () => setTheme('dark');
+  document.getElementById('theme-light').onclick = () => setTheme('light');
+  document.getElementById('reset').onclick = () => {
+    document.getElementById('wst-popup')?.remove();
+    seed();
+    drawChrome();
+    document.querySelector('#wst-button button')?.click();
+  };
+
+  if (params.get('open') !== '0') {
+    window.addEventListener('load', () => setTimeout(() => document.querySelector('#wst-button button')?.click(), 50));
+  }
+})();
+</script>
+<script src="../workspace-tools.js"></script>
+</body>
+</html>
