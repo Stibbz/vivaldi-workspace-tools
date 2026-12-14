@@ -18,7 +18,7 @@
   const POPUP_ID = 'wst-popup';
   const LOG_PREFIX = '[workspace-tools]';
   // Take the place of Vivaldi's own workspace button (tab bar or wherever it sits). The
-  // original stays in the page, hidden, and opens from "Manage workspaces".
+  // original stays in the page, hidden, and opens from "Edit workspaces".
   // Set to false to keep Vivaldi's button and put ours in the address bar instead.
   const REPLACE_WORKSPACE_PICKER = true;
   const NATIVE_PICKER_SELECTOR = '.button-toolbar.workspace-popup:not(#wst-button)';
@@ -685,19 +685,13 @@
       title: 'Workspace Tools',
       body: [
         flash ?? null,
+        currentSiteCard(popup, { current, workspaces, rules }),
         section('Workspaces', [
           // The switchable workspaces sit in their own island, apart from the actions below.
           element('div', { className: 'wst-island' }, workspaces.length
             ? workspaces.map((workspace) => workspaceRow(popup, workspace, entries, current))
-            : [element('p', { className: 'wst-hint', textContent: 'No workspaces yet. Create one with Manage workspaces.' })]),
-          nativePicker() ? menuRow({
-            iconName: 'workspace',
-            label: 'Manage workspaces',
-            detail: 'Vivaldi\'s menu: new, rename, icons, order',
-            onClick: () => { popup.remove(); openNativePicker(); },
-          }) : null,
+            : [element('p', { className: 'wst-hint', textContent: 'No workspaces yet. Create one with Edit workspaces at the bottom.' })]),
         ]),
-        currentSiteCard(popup, { current, workspaces, rules }),
         section('Tidy up', [
           menuRow({
             iconName: 'sort',
@@ -720,6 +714,14 @@
             disabled: !duplicates.length,
           }),
         ]),
+        // Vivaldi's own workspace menu is hidden while this button replaces it; this is the
+        // way back to it for creating, renaming, re-iconing, reordering and deleting.
+        nativePicker() ? element('div', { className: 'wst-bottom' }, [menuRow({
+          iconName: 'workspace',
+          label: 'Edit workspaces',
+          detail: 'Create, rename, change icon, reorder or delete (Vivaldi\'s menu)',
+          onClick: () => { popup.remove(); openNativePicker(); },
+        })]) : null,
       ],
     });
   }
@@ -1226,7 +1228,7 @@
     }
   }
 
-  // "Manage workspaces": show Vivaldi's button for as long as its menu is open.
+  // "Edit workspaces": show Vivaldi's button for as long as its menu is open.
   async function openNativePicker() {
     document.documentElement.classList.add('wst-show-native');
     await delay(0);
@@ -1411,7 +1413,7 @@
     ${P} .wst-island { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; padding: 3px; border-radius: var(--radius, 4px);
       background-color: var(--colorBg, rgba(255,255,255,.06)); }
     ${P} .wst-island > .wst-hint { padding: 6px; }
-    ${P} .wst-section + .wst-card { margin-top: 12px; }
+    ${P} .wst-bottom { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--colorBorder, rgba(255,255,255,.1)); }
     ${P} .wst-island .wst-workspace:hover { background-color: var(--colorBgDark, rgba(0,0,0,.12)); }
     .theme-dark ${P} .wst-island .wst-workspace:hover { background-color: var(--colorBgLighter, rgba(255,255,255,.06)); }
     ${P} .wst-island .wst-current { background-color: var(--colorHighlightBgAlpha, rgba(61,120,224,.18)); }
