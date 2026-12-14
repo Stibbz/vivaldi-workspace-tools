@@ -2,7 +2,7 @@
 // Adds a toolbar button with:
 //   - "Sort tabs into workspaces": on-demand version of Workspace Rules, with a preview.
 //   - "Rules": guided rule editor (add current site, suggestions for uncovered sites, live
-//     match counts); rules live in localStorage and save as you type.
+//     match counts); rules live in chrome.storage.local and save as you type.
 //   - "Close duplicate tabs": same URL in the same workspace, with a preview.
 //   - Per workspace: switch, Sleep (discard all tabs) and Wake (reload sleeping tabs in batches).
 //   - By default it replaces Vivaldi's workspace button and shows the current workspace.
@@ -232,19 +232,48 @@
   }
 
   // ---- Rule storage ------------------------------------------------------
-  // localStorage of Vivaldi's UI page: survives restarts and is read on every Sort,
-  // so saving in the editor takes effect immediately.
+  // Vivaldi's UI page has localStorage set to null, so rules live in chrome.storage.local
+  // (survives restarts). That API is async while the UI reads rules synchronously, so we keep
+  // an in-memory copy: loaded once at startup, written through on every save, and refreshed
+  // from onChanged so several Vivaldi windows (each its own window.html) stay in step.
+  // Outside Vivaldi (preview/preview.html) there is no chrome.storage; use localStorage there.
   // Shape: [{ workspaceId, expression }], ordered; first match wins.
-  function loadRules() {
+  const extensionStorage = globalThis.chrome?.storage?.local ?? null;
+  let cachedRules = [];
+
+  const toStoredRules = (rules) => rules.map(({ workspaceId, expression }) => ({ workspaceId, expression }));
+
+  const rulesReady = (async () => {
     try {
-      const stored = JSON.parse(localStorage.getItem(RULES_STORAGE_KEY));
-      if (Array.isArray(stored)) return stored;
-    } catch { /* corrupt or missing: start empty */ }
-    return [];
+      const stored = extensionStorage
+        ? (await extensionStorage.get(RULES_STORAGE_KEY))[RULES_STORAGE_KEY]
+        : JSON.parse(globalThis.localStorage?.getItem(RULES_STORAGE_KEY) ?? 'null');
+      if (Array.isArray(stored)) cachedRules = toStoredRules(stored);
+    } catch (error) {
+      console.error(LOG_PREFIX, 'could not load rules', error);
+    }
+  })();
+
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, areaName) => {
+    if (areaName === 'local' && RULES_STORAGE_KEY in changes) {
+      const updated = changes[RULES_STORAGE_KEY].newValue;
+      cachedRules = Array.isArray(updated) ? toStoredRules(updated) : [];
+    }
+  });
+
+  // Returns a copy: callers edit it freely and hand it back to saveRules.
+  function loadRules() {
+    return cachedRules.map((rule) => ({ ...rule }));
   }
 
   function saveRules(rules) {
-    localStorage.setItem(RULES_STORAGE_KEY, JSON.stringify(rules.map(({ workspaceId, expression }) => ({ workspaceId, expression }))));
+    cachedRules = toStoredRules(rules);
+    const snapshot = loadRules();
+    if (extensionStorage) {
+      extensionStorage.set({ [RULES_STORAGE_KEY]: snapshot }).catch((error) => console.error(LOG_PREFIX, 'could not save rules', error));
+    } else {
+      globalThis.localStorage?.setItem(RULES_STORAGE_KEY, JSON.stringify(snapshot));
+    }
   }
 
   function compileRules(rules) {
@@ -1269,7 +1298,7 @@
       }
     }
     (document.getElementById('browser') ?? document.body).append(popup);
-    renderMain(popup);
+    rulesReady.then(() => renderMain(popup));
   }
 
   document.addEventListener('mousedown', (event) => {
