@@ -441,8 +441,57 @@
     query: { label: 'Advanced query', placeholder: 'site:github.com -inurl:issues' },
   };
 
-  // "a OR b OR c" where every term uses the same operator maps onto the simple form.
+  // A rule is "<base> -x -y": trailing exclusions are split off and edited as their own
+  // fields, so "inurl:draak.org -site:glance.draak.org" shows as URL contains draak.org,
+  // except glance.draak.org. The editor state is { kind, values, query, excludes }.
   function describeExpression(expression) {
+    const { base, excludes } = splitExclusions(expression || '');
+    return { ...describeBase(base), query: base, excludes };
+  }
+
+  // Peels "-term" parts off the end, but only where they are top-level ANDs:
+  // "a OR -b" and "a AND -b" stay whole, and a rule is never reduced to nothing.
+  function splitExclusions(expression) {
+    let tokens;
+    try { tokens = tokenize(expression); } catch { return { base: expression, excludes: [] }; }
+    const excludes = [];
+    let end = tokens.length;
+    while (end >= 3 && tokens[end - 2].type === 'NOT' && tokens[end - 1].type === 'TERM'
+      && !['OR', 'AND', 'NOT', '('].includes(tokens[end - 3].type)) {
+      excludes.unshift(formatExclusion(tokens[end - 1]));
+      end -= 2;
+    }
+    const base = end === tokens.length ? expression : expression.slice(0, tokens[end].position).trimEnd();
+    return { base, excludes };
+  }
+
+  // Shown without "site:" since sites are the common case; other operators stay visible.
+  function formatExclusion(term) {
+    return (term.operator === 'site' ? '' : `${term.operator}:`) + quoteIfNeeded(term.value);
+  }
+
+  // What the user typed in an exclusion field, as a term: "glance.draak.org" -> site:glance.draak.org,
+  // "intitle:draft" stays as written. Empty input gives ''.
+  function exclusionTerm(text) {
+    const operatorMatch = /^(site|inurl|intitle):(.*)$/i.exec(text.trim());
+    if (!operatorMatch) {
+      const site = normalizeSite(text);
+      return site ? `site:${site}` : '';
+    }
+    const operator = operatorMatch[1].toLowerCase();
+    const value = operator === 'site' ? normalizeSite(operatorMatch[2]) : quoteIfNeeded(operatorMatch[2]);
+    return value && value !== '""' ? `${operator}:${value}` : '';
+  }
+
+  // AND is the loosest operator, so appending "-x" always means "<base> and not x", even when
+  // the base contains OR. Exclusions without a base would match everything else, so drop them.
+  function composeExpression(base, excludes) {
+    if (!base.trim()) return '';
+    return [base.trim(), ...excludes.map(exclusionTerm).filter(Boolean).map((term) => `-${term}`)].join(' ');
+  }
+
+  // "a OR b OR c" where every term uses the same operator maps onto the simple form.
+  function describeBase(expression) {
     const advanced = { kind: 'query', values: [] };
     let tokens;
     try { tokens = tokenize(expression || ''); } catch { return advanced; }
@@ -728,6 +777,8 @@
             detail: !rules.length ? 'Add a rule first' : moves.length ? `${plural(moves.length, 'tab')} to move` : 'Everything is in place',
             onClick: () => (rules.length ? renderSortPreview(popup) : renderRules(popup)),
             badge: moves.length || null,
+            // Nothing to do when every tab already matches its rule; without rules it opens the editor.
+            disabled: rules.length > 0 && !moves.length,
           }),
           menuRow({
             iconName: 'rules',
@@ -957,7 +1008,7 @@
     const [workspaces, entries, current] = await Promise.all([getWorkspaces(), getPageTabs(), getCurrentTab()]);
     const pages = entries.filter((entry) => isWebTab(entry.tab)).map((entry) => ({ ...entry, page: pageOf(entry.tab) }));
     const rules = loadRules();
-    const states = rules.map((rule) => ({ ...describeExpression(rule.expression), lastQuery: rule.expression }));
+    const states = rules.map((rule) => describeExpression(rule.expression));
 
     const suggestionsHost = element('div');
     const list = element('div', { className: 'wst-rule-list' });
@@ -1018,7 +1069,9 @@
       const rule = rules[index];
       const state = states[index];
       const card = element('div', { className: 'wst-rule' });
-      const input = element('input', { type: 'text', spellcheck: false, value: state.kind === 'query' ? rule.expression : state.values.join(', ') });
+      const input = element('input', { type: 'text', spellcheck: false, value: state.kind === 'query' ? state.query : state.values.join(', ') });
+      const baseExpression = () => (state.kind === 'query' ? state.query : buildExpression(state.kind, state.values));
+      const recompose = () => { rule.expression = composeExpression(baseExpression(), state.excludes); };
       const preview = element('div', { className: 'wst-rule-preview' });
       const status = element('button', { type: 'button', className: 'wst-match' });
       const matchList = element('div', { className: 'wst-match-list', hidden: true });
@@ -1038,7 +1091,7 @@
           preview.classList.add('wst-error');
           preview.textContent = `${error.message} at character ${error.position + 1}`;
         }
-        if (tree && state.kind !== 'query') {
+        if (tree && (state.kind !== 'query' || state.excludes.some((text) => exclusionTerm(text)))) {
           preview.append(element('span', { textContent: 'Saved as ' }), element('code', { textContent: rule.expression }));
         }
 
@@ -1062,31 +1115,62 @@
 
       input.oninput = () => {
         if (state.kind === 'query') {
-          rule.expression = input.value;
-          state.lastQuery = input.value;
+          state.query = input.value;
         } else {
           state.values = splitValues(input.value);
-          rule.expression = buildExpression(state.kind, state.values);
         }
+        recompose();
         update();
         commit();
       };
+
+      // Exclusions: one field each, "except [glance.draak.org] [x]", plus an Exclude button.
+      const excludeList = element('div', { className: 'wst-excludes' });
+      const renderExcludes = (focusLast = false) => {
+        excludeList.replaceChildren(...state.excludes.map((text, excludeIndex) => {
+          const field = element('input', { type: 'text', spellcheck: false, value: text, placeholder: 'glance.draak.org' });
+          field.oninput = () => {
+            state.excludes[excludeIndex] = field.value;
+            recompose();
+            update();
+            commit();
+          };
+          const removeButton = iconButton('trash', 'Remove exclusion', () => {
+            state.excludes.splice(excludeIndex, 1);
+            recompose();
+            update();
+            commit();
+            renderExcludes();
+          });
+          return element('div', { className: 'wst-rule-line' }, [
+            element('span', { className: 'wst-label', textContent: 'except' }),
+            element('div', { className: 'wst-exclude-field' }, [field, removeButton]),
+          ]);
+        }));
+        if (focusLast) excludeList.lastElementChild?.querySelector('input')?.focus();
+      };
+      const excludeButton = button('Exclude', () => {
+        state.excludes.push('');
+        renderExcludes(true);
+      }, { variant: 'wst-link', iconName: 'plus', title: 'Skip a site (or inurl:/intitle: term) that this rule would otherwise match' });
+      renderExcludes();
 
       const kindSelect = selectBox(
         Object.entries(RULE_KINDS).map(([value, kind]) => ({ value, label: kind.label })),
         state.kind,
         (newKind) => {
           if (newKind === 'query') {
-            input.value = rule.expression;
+            state.query = baseExpression();
+            input.value = state.query;
           } else {
             if (state.kind === 'query') {
-              const described = describeExpression(rule.expression);
+              const described = describeBase(state.query);
               state.values = described.kind === 'query' ? [] : described.values;
             }
-            rule.expression = buildExpression(newKind, state.values);
             input.value = state.values.join(', ');
           }
           state.kind = newKind;
+          recompose();
           update();
           commit();
           input.focus();
@@ -1130,6 +1214,8 @@
         element('div', { className: 'wst-rule-number', textContent: String(index + 1), title: 'Rules are checked top to bottom; the first match wins.' }),
         element('div', { className: 'wst-rule-main' }, [
           element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'When' }), kindSelect, input]),
+          excludeList,
+          element('div', { className: 'wst-rule-line wst-exclude-add' }, [element('span'), excludeButton]),
           element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'move to' }), workspaceSelect, status]),
           preview,
           matchList,
@@ -1169,7 +1255,7 @@
       footer: [
         button('New rule', () => {
           rules.push({ workspaceId: undefined, expression: '' });
-          states.push({ kind: 'site', values: [], lastQuery: '' });
+          states.push({ kind: 'site', values: [], query: '', excludes: [] });
           commit();
           renderList();
           list.lastElementChild?.querySelector('input')?.focus();
@@ -1542,6 +1628,11 @@
     ${P} .wst-rule-line { display: grid; grid-template-columns: 52px 150px 1fr; gap: 6px; align-items: center; }
     ${P} .wst-rule-line .wst-label { text-align: right; }
     ${P} .wst-rule-line .wst-select { width: 100%; }
+    ${P} .wst-excludes { display: contents; }
+    ${P} .wst-exclude-field { grid-column: 2 / 4; display: flex; gap: 4px; align-items: center; min-width: 0; }
+    ${P} .wst-exclude-field input { flex: 1 1 auto; min-width: 0; }
+    ${P} .wst-exclude-add { margin-top: -4px; }
+    ${P} .wst-exclude-add .wst-link { justify-self: start; display: inline-flex; gap: 3px; align-items: center; font-size: 12px; }
     ${P} .wst-rule-tools { display: flex; flex-direction: column; gap: 0; }
     ${P} .wst-rule-preview { padding-left: 58px; font-size: 11.5px; color: var(--colorFgFadedMost, rgba(255,255,255,.5)); }
     ${P} .wst-rule-preview:empty { display: none; }
