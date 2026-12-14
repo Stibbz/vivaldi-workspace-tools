@@ -3,7 +3,8 @@
   Preview of the Workspace Tools UI outside Vivaldi: a stand-in browser window with
   Vivaldi-style theme variables and mocked vivaldi.* / chrome.tabs APIs.
   Open this file directly in any browser. Nothing here touches real tabs.
-  ?theme=light switches the theme, ?open=0 leaves the popup closed.
+  ?theme=light switches the theme, ?open=0 leaves the popup closed, ?icons=svg uses
+  Vivaldi-style SVG workspace icons instead of emoji.
 -->
 <html lang="en">
 <head>
@@ -41,8 +42,19 @@
   .tab span { overflow: hidden; text-overflow: ellipsis; }
   .tab.active { background: var(--colorBg); color: var(--colorFg); }
   .tab img { width: 14px; height: 14px; }
-  .workspace-pill { display: flex; align-items: center; gap: 6px; padding: 4px 10px; margin-right: 6px; border-radius: 6px; font-size: 12px;
-    background: var(--colorBg); }
+  .tabbar { align-items: center; }
+  .tabbar .tabs { display: flex; gap: 2px; align-self: flex-end; min-width: 0; }
+  /* Stand-in for Vivaldi's workspace button and popup (hidden by the mod). */
+  .button-toolbar.tabbar-workspace-button { height: 30px; margin: 0 3px 4px; position: relative; display: flex; }
+  .button-toolbar.tabbar-workspace-button > button { display: flex; align-items: center; gap: 6px; padding: 0 8px; border: 0; border-radius: 3px;
+    background: transparent; color: inherit; font: inherit; }
+  .button-popup { position: absolute; top: 34px; left: 0; z-index: 10; width: 250px; background: var(--colorBgLight); border-radius: 6px;
+    box-shadow: 0 0 0 1px rgba(0,0,0,.1), 0 3px 10px rgba(0,0,0,.3); }
+  .WorkspacePopup-Items { padding: 6px; }
+  .workspace-item-wrapper { display: flex; gap: 6px; align-items: center; width: 100%; padding: 6px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: left; }
+  .workspace-item-wrapper:hover { background: var(--colorBg); }
+  .workspace-item-wrapper .title p { margin: 0; }
+  .workspace-item-wrapper .tab-count { font-size: 11.5px; opacity: .6; }
   .toolbar.toolbar-mainbar { display: flex; align-items: center; gap: 2px; padding: 3px 6px; background: var(--colorBg);
     border-bottom: 1px solid var(--colorBgDark); }
   .toolbar-mainbar > .button-toolbar > button { display: flex; align-items: center; justify-content: center; min-width: 34px; height: 34px; padding: 0;
@@ -63,7 +75,7 @@
   <button id="reset">Reset demo</button>
 </div>
 <div id="app">
-  <div id="browser" class="theme-dark win">
+  <div id="browser" class="theme-dark win tabs-top">
     <div class="tabbar" id="tabbar"></div>
     <div class="toolbar toolbar-mainbar">
       <div class="button-toolbar"><button title="Back"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button></div>
@@ -94,11 +106,13 @@
     `<text x="8" y="12" font-family="Segoe UI,Arial" font-size="11" font-weight="700" fill="#fff" text-anchor="middle">${letter}</text></svg>`);
 
   const WORKSPACES = [
-    { id: 101, name: 'Work', emoji: '💼' },
-    { id: 102, name: 'Media', emoji: '🎬' },
-    { id: 103, name: 'Research', emoji: '🔬' },
-    { id: 104, name: 'Personal', emoji: '🏠' },
+    { id: 101, name: 'Work', emoji: '💼', icon: '<svg viewBox="0 0 16 16"><path d="M5 3V2h6v1h3v10H2V3h3Zm1 0h4V2.9H6V3Z"/></svg>' },
+    { id: 102, name: 'Media', emoji: '🎬', icon: '<svg viewBox="0 0 16 16"><path d="M4 2.5v11l10-5.5L4 2.5Z"/></svg>' },
+    { id: 103, name: 'Research', emoji: '🔬', icon: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="black" stroke-width="2"/><path d="m10 10 4 4" stroke="black" stroke-width="2"/></svg>' },
+    { id: 104, name: 'Personal', emoji: '🏠', icon: '<svg viewBox="0 0 16 16"><path d="M8 1.5 1.5 7.5H3.5V14h3.5v-4h2v4h3.5V7.5h2L8 1.5Z"/></svg>' },
   ];
+  // Vivaldi uses the emoji when one is set, otherwise the icon.
+  if (params.get('icons') === 'svg') for (const workspace of WORKSPACES) delete workspace.emoji;
   const TAB_SEED = [
     ['https://www.figma.com/file/k2/Dashboard-redesign', 'Dashboard redesign – Figma', 'F', '#a259ff', 101, true],
     ['https://github.com/stibbz/vivaldi-workspace-tools', 'stibbz/vivaldi-workspace-tools', 'G', '#24292f', 101],
@@ -126,7 +140,7 @@
   function seed() {
     tabs = TAB_SEED.map(([url, title, letter, color, workspaceId, active], index) => ({
       id: index + 1, windowId: 1, index, url, title, active: Boolean(active), pinned: false, audible: false,
-      discarded: index % 5 === 3, status: 'complete', favIconUrl: letterIcon(letter, color),
+      discarded: index % 5 === 3, status: 'complete', favIconUrl: letterIcon(letter, color), lastAccessed: Date.now() - index * 60000,
       vivExtData: JSON.stringify({ workspaceId }),
     }));
     localStorage.setItem('workspace-tools.rules.v1', JSON.stringify(RULE_SEED));
@@ -137,6 +151,7 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const copy = (tab) => ({ ...tab });
 
+  const listeners = [];
   window.vivaldi = {
     prefs: { get: (path, callback) => callback({ value: path === 'vivaldi.workspaces.list' ? WORKSPACES : [] }) },
     tabsPrivate: {
@@ -149,6 +164,17 @@
   window.chrome = {
     tabs: {
       query: async (filter = {}) => tabs.filter((tab) => !filter.active || tab.active).map(copy),
+      update: async (id, { active }) => {
+        if (!active) return;
+        for (const tab of tabs) tab.active = tab.id === id;
+        const tab = tabs.find((t) => t.id === id);
+        tab.lastAccessed = Date.now();
+        tab.discarded = false;
+        drawChrome();
+        listeners.forEach((listener) => listener({ tabId: id, windowId: 1 }));
+      },
+      onActivated: { addListener: (listener) => listeners.push(listener) },
+      onUpdated: { addListener: () => {} },
       get: async (id) => { const tab = tabs.find((t) => t.id === id); if (!tab) throw new Error('No tab'); return copy(tab); },
       discard: async (id) => { const tab = tabs.find((t) => t.id === id); if (tab) tab.discarded = true; },
       reload: async (id) => { const tab = tabs.find((t) => t.id === id); if (tab) { tab.discarded = false; tab.status = 'loading'; await sleep(150); tab.status = 'complete'; } },
@@ -156,15 +182,46 @@
     },
   };
 
+  // Vivaldi's workspace button: pointerdown toggles its popup, pointerup on an item switches.
+  const picker = document.createElement('div');
+  picker.className = 'button-toolbar workspace-popup workspace-anchor tabbar-workspace-button';
+  const pickerButton = document.createElement('button');
+  picker.append(pickerButton);
+  pickerButton.addEventListener('pointerdown', () => {
+    const open = picker.querySelector('.button-popup');
+    if (open) { open.remove(); return; }
+    const popup = document.createElement('div');
+    popup.className = 'button-popup';
+    const items = document.createElement('div');
+    items.className = 'WorkspacePopup WorkspacePopup-Items';
+    for (const workspace of WORKSPACES) {
+      const item = document.createElement('button');
+      item.className = 'workspace-item-wrapper';
+      const count = tabs.filter((tab) => workspaceOf(tab) === workspace.id).length;
+      item.innerHTML = '<div class="avatar"></div><div class="title"><p></p><p class="tab-count"></p></div>';
+      item.querySelector('.avatar').textContent = workspace.emoji ?? '▢';
+      item.querySelector('.title p').textContent = workspace.name;
+      item.querySelector('.tab-count').textContent = `${count} tabs`;
+      item.addEventListener('pointerup', (event) => {
+        if (event.button !== 0) return;
+        const candidates = tabs.filter((tab) => workspaceOf(tab) === workspace.id).sort((x, y) => y.lastAccessed - x.lastAccessed);
+        popup.remove();
+        if (candidates[0]) window.chrome.tabs.update(candidates[0].id, { active: true });
+      });
+      items.append(item);
+    }
+    popup.append(items);
+    picker.append(popup);
+  });
+  const tabStrip = document.createElement('div');
+  tabStrip.className = 'tabs';
+  document.getElementById('tabbar').append(picker, tabStrip);
+
   function drawChrome() {
     const active = tabs.find((tab) => tab.active);
     const workspace = WORKSPACES.find((w) => w.id === workspaceOf(active));
-    const bar = document.getElementById('tabbar');
-    bar.replaceChildren();
-    const pill = document.createElement('div');
-    pill.className = 'workspace-pill';
-    pill.textContent = workspace ? `${workspace.emoji} ${workspace.name}` : 'No workspace';
-    bar.append(pill);
+    pickerButton.textContent = workspace ? `${workspace.emoji ?? ''} ${workspace.name} ▾` : 'Workspaces ▾';
+    tabStrip.replaceChildren();
     for (const tab of tabs.filter((t) => workspaceOf(t) === workspaceOf(active))) {
       const node = document.createElement('div');
       node.className = 'tab' + (tab.active ? ' active' : '');
@@ -173,7 +230,7 @@
       const label = document.createElement('span');
       label.textContent = tab.title;
       node.append(img, label);
-      bar.append(node);
+      tabStrip.append(node);
     }
     document.getElementById('urlbar').textContent = active.url;
     document.getElementById('webview').textContent = active.title;
