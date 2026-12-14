@@ -686,7 +686,8 @@
       body: [
         flash ?? null,
         section('Workspaces', [
-          ...(workspaces.length
+          // The switchable workspaces sit in their own island, apart from the actions below.
+          element('div', { className: 'wst-island' }, workspaces.length
             ? workspaces.map((workspace) => workspaceRow(popup, workspace, entries, current))
             : [element('p', { className: 'wst-hint', textContent: 'No workspaces yet. Create one with Manage workspaces.' })]),
           nativePicker() ? menuRow({
@@ -1407,6 +1408,14 @@
     ${P} .wst-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--radiusRound, 9px); font-size: 11px; font-weight: 600;
       display: inline-flex; align-items: center; justify-content: center;
       color: var(--colorHighlightFg, #fff); background: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-island { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; padding: 3px; border-radius: var(--radius, 4px);
+      background-color: var(--colorBg, rgba(255,255,255,.06)); }
+    ${P} .wst-island > .wst-hint { padding: 6px; }
+    ${P} .wst-section + .wst-card { margin-top: 12px; }
+    ${P} .wst-island .wst-workspace:hover { background-color: var(--colorBgDark, rgba(0,0,0,.12)); }
+    .theme-dark ${P} .wst-island .wst-workspace:hover { background-color: var(--colorBgLighter, rgba(255,255,255,.06)); }
+    ${P} .wst-island .wst-current { background-color: var(--colorHighlightBgAlpha, rgba(61,120,224,.18)); }
+    ${P} .wst-island .wst-current:hover { background-color: var(--colorHighlightBgAlpha, rgba(61,120,224,.18)); }
     ${P} .wst-workspace { padding: 0; gap: 0; }
     ${P} .wst-switch { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; padding: 6px; border: 0; border-radius: var(--radius, 4px);
       background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
