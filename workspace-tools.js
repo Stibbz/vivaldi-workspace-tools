@@ -1,12 +1,15 @@
-// Vivaldi Workspace Tools - UI mod, loaded by window.html (see install.ps1).
+// Vivaldi Workspace Tools - UI mod, loaded by window.html (see install.ps1 / install.sh).
 // Adds a toolbar button with:
 //   - "Sort tabs into workspaces": on-demand version of Workspace Rules, with a preview.
 //   - "Rules": guided rule editor (add current site, suggestions for uncovered sites, live
 //     match counts); rules live in chrome.storage.local and save as you type.
 //   - "Close duplicate tabs": same URL in the same workspace, with a preview.
-//   - Per workspace: switch, Sleep (discard all tabs) and Wake (reload sleeping tabs in batches).
+//   - Per workspace: switch, Sleep (discard all tabs) and Wake (reload sleeping tabs in batches),
+//     including "No workspace" (tabs in this window that belong to none).
+//   - "Edit workspaces": create, rename, change icon or emoji, reorder and delete.
 //   - By default it replaces Vivaldi's workspace button and shows the current workspace.
-// Relies on Vivaldi-private APIs (vivaldi.prefs, vivaldi.tabsPrivate); verified on 8.3.
+// Relies on Vivaldi-private APIs (vivaldi.prefs, vivaldi.tabsPrivate, and Vivaldi's own
+// workspace actions from its webpack registry); verified on 8.3.
 (() => {
   'use strict';
 
@@ -18,8 +21,9 @@
   const POPUP_ID = 'wst-popup';
   const LOG_PREFIX = '[workspace-tools]';
   // Take the place of Vivaldi's own workspace button (tab bar or wherever it sits). The
-  // original stays in the page, hidden, and opens from "Edit workspaces".
-  // Set to false to keep Vivaldi's button and put ours in the address bar instead.
+  // original stays in the page, hidden; switching falls back to it if Vivaldi's workspace
+  // actions can't be found. Set to false to keep Vivaldi's button and put ours in the
+  // address bar instead.
   const REPLACE_WORKSPACE_PICKER = true;
   const NATIVE_PICKER_SELECTOR = '.button-toolbar.workspace-popup:not(#wst-button)';
 
@@ -55,9 +59,90 @@
     return raw && typeof raw === 'object' && !Array.isArray(raw) && 'value' in raw ? raw.value : raw;
   }
 
+  // ---- Vivaldi's own workspace actions -------------------------------------
+  // Vivaldi keeps workspaces in an in-memory store that writes vivaldi.workspaces.list but
+  // never reads it back, so editing the pref would be overwritten on the next change. We use
+  // Vivaldi's own action modules instead, from its webpack registry. That registry lives in
+  // the "portal" page (main.html) that renders every window, reachable via getViews().
+  // Modules are found by a marker in their source plus the shape of their export, never by
+  // id, since ids change with every build. Only modules whose source matches are required.
+  const WEBPACK_CHUNK_GLOBAL = 'webpackChunkgapp_browser_react';
+  const INTERNAL_MODULES = {
+    workspaceActions: { marker: 'addWorkspaceWithId', test: (value) => typeof value?.addWorkspace === 'function' && typeof value.setName === 'function' && typeof value.setOrder === 'function' },
+    pageActions: { marker: 'closeWorkspaceTabs:', test: (value) => typeof value?.setActiveWorkspace === 'function' && typeof value.closeWorkspaceTabs === 'function' },
+    dialogActions: { marker: 'showDeleteWorkspace(', test: (value) => typeof value?.showDeleteWorkspace === 'function' },
+    workspaceStore: { marker: 'getRandomIcon(', test: (value) => typeof value?.getWorkspaces === 'function' && typeof value.getActiveWorkspaceId === 'function' },
+  };
+  let internals = null;
+  let internalsFailedAt = 0;
+  let internalsWarned = false;
+
+  function findInternals() {
+    const views = [window, ...(globalThis.chrome?.extension?.getViews?.() ?? [])];
+    const chunks = views.map((view) => { try { return view[WEBPACK_CHUNK_GLOBAL]; } catch { return undefined; } }).find(Array.isArray);
+    if (!chunks) throw new Error('webpack registry not found');
+    let webpackRequire;
+    chunks.push([[`wst-${Date.now()}`], {}, (runtimeRequire) => { webpackRequire = runtimeRequire; }]);
+    if (!webpackRequire?.m) throw new Error('webpack require not captured');
+
+    const found = {};
+    const pending = new Map(Object.entries(INTERNAL_MODULES));
+    for (const [id, factory] of Object.entries(webpackRequire.m)) {
+      if (!pending.size) break;
+      let source;
+      try { source = Function.prototype.toString.call(factory); } catch { continue; }
+      for (const [name, { marker, test }] of pending) {
+        if (!source.includes(marker)) continue;
+        const exports = webpackRequire(id);
+        const value = test(exports) ? exports : Object.values(exports ?? {}).find(test);
+        if (value) {
+          found[name] = value;
+          found[`${name}Exports`] = exports;
+          pending.delete(name);
+        }
+      }
+    }
+    if (pending.size) throw new Error(`not found: ${[...pending.keys()].join(', ')}`);
+
+    // The store module also exports Vivaldi's icon set; setIcon takes an index into it.
+    const iconList = Object.values(found.workspaceStoreExports).find((value) => Array.isArray(value) && value.length && value.every((item) => typeof item === 'string'));
+    found.icons = (iconList ?? []).map((svg, index) => ({ index, svg })).filter(({ svg }) => svg.trim().startsWith('<svg'));
+
+    // Keep the button's name and icon current when workspaces change anywhere.
+    const onStoreChange = () => refreshButton();
+    found.workspaceStore.addListener?.(onStoreChange);
+    window.addEventListener('pagehide', () => found.workspaceStore.removeListener?.(onStoreChange));
+    return found;
+  }
+
+  // null when unavailable (Vivaldi changed its internals); retried every few seconds.
+  function vivaldiInternals() {
+    if (internals) return internals;
+    if (Date.now() - internalsFailedAt < 5000) return null;
+    try {
+      internals = findInternals();
+    } catch (error) {
+      internalsFailedAt = Date.now();
+      if (!internalsWarned) console.warn(LOG_PREFIX, 'Vivaldi workspace actions unavailable; editing is off and switching uses Vivaldi\'s button', error);
+      internalsWarned = true;
+    }
+    return internals;
+  }
+
   async function getWorkspaces() {
+    const store = vivaldiInternals()?.workspaceStore;
+    if (store) {
+      try { return [...store.getWorkspaces()]; } catch (error) { console.warn(LOG_PREFIX, 'workspace store read failed', error); }
+    }
     const list = await getPrefValue('vivaldi.workspaces.list');
     return Array.isArray(list) ? list : [];
+  }
+
+  async function currentWindowId() {
+    try {
+      if (globalThis.chrome?.windows?.getCurrent) return (await chrome.windows.getCurrent()).id;
+    } catch { /* fall through */ }
+    return (await getCurrentTab())?.tab.windowId;
   }
 
   function extDataOf(tab) {
@@ -72,8 +157,12 @@
       .map((tab) => ({ tab, workspaceId: extDataOf(tab).workspaceId }));
   }
 
-  async function tabsInWorkspace(workspaceId) {
-    return (await getPageTabs()).filter((entry) => entry.workspaceId === workspaceId).map((entry) => entry.tab);
+  // workspaceId undefined means "No workspace"; like Vivaldi, those count per window.
+  const inWorkspace = (entry, workspaceId, windowId) => entry.workspaceId === workspaceId
+    && (workspaceId !== undefined || windowId === undefined || entry.tab.windowId === windowId);
+
+  async function tabsInWorkspace(workspaceId, windowId) {
+    return (await getPageTabs()).filter((entry) => inWorkspace(entry, workspaceId, windowId)).map((entry) => entry.tab);
   }
 
   async function workspaceIdOfTab(tabId) {
@@ -383,9 +472,9 @@
   }
 
   // ---- Sleep / Wake ------------------------------------------------------
-  async function sleepWorkspace(workspaceId) {
+  async function sleepWorkspace(workspaceId, windowId) {
     let sleptCount = 0;
-    for (const tab of await tabsInWorkspace(workspaceId)) {
+    for (const tab of await tabsInWorkspace(workspaceId, windowId)) {
       // Chromium refuses to discard the active tab; audible tabs would cut off playback.
       if (tab.discarded || tab.active || tab.audible) continue;
       try {
@@ -411,8 +500,8 @@
   }
 
   // Batched so a workspace full of Forma/ACC tabs doesn't start every 3D app at once.
-  async function wakeWorkspace(workspaceId, onProgress) {
-    const sleepingTabs = (await tabsInWorkspace(workspaceId)).filter((tab) => tab.discarded);
+  async function wakeWorkspace(workspaceId, windowId, onProgress) {
+    const sleepingTabs = (await tabsInWorkspace(workspaceId, windowId)).filter((tab) => tab.discarded);
     for (let start = 0; start < sleepingTabs.length; start += WAKE_BATCH_SIZE) {
       const batch = sleepingTabs.slice(start, start + WAKE_BATCH_SIZE);
       await Promise.all(batch.map(async (tab) => {
@@ -678,9 +767,9 @@
     for (const node of popup.querySelectorAll('button, input, select')) node.disabled = isBusy;
   }
 
-  function section(title, children, { hint } = {}) {
+  function section(title, children, { hint, action } = {}) {
     return element('section', { className: 'wst-section' }, [
-      element('h3', { className: 'wst-section-title', textContent: title }),
+      element('h3', { className: 'wst-section-title' }, [element('span', { textContent: title }), action ?? null]),
       hint ? element('p', { className: 'wst-hint', textContent: hint }) : null,
       ...children,
     ]);
@@ -758,6 +847,15 @@
       getWorkspaces(), getPageTabs(), getCurrentTab(), planSort(), planDuplicateClose(),
     ]);
     const rules = loadRules();
+    const canEdit = Boolean(vivaldiInternals());
+    const newWorkspaceRow = canEdit
+      ? element('div', { className: 'wst-item wst-workspace' }, [
+        element('button', { type: 'button', className: 'wst-switch wst-new', onclick: () => renderManage(popup, { create: true }) }, [
+          icon('plus', 'wst-avatar'),
+          element('span', { className: 'wst-item-text' }, [element('span', { className: 'wst-item-title', textContent: 'New workspace' })]),
+        ]),
+      ])
+      : null;
 
     showView(popup, {
       title: 'Workspace Tools',
@@ -766,10 +864,17 @@
         currentSiteCard(popup, { current, workspaces, rules }),
         section('Workspaces', [
           // The switchable workspaces sit in their own island, apart from the actions below.
-          element('div', { className: 'wst-island' }, workspaces.length
-            ? workspaces.map((workspace) => workspaceRow(popup, workspace, entries, current))
-            : [element('p', { className: 'wst-hint', textContent: 'No workspaces yet. Create one with Edit workspaces at the bottom.' })]),
-        ]),
+          element('div', { className: 'wst-island' }, [
+            ...(workspaces.length
+              ? [NO_WORKSPACE, ...workspaces].map((workspace) => workspaceRow(popup, workspace, entries, current))
+              : [element('p', { className: 'wst-hint', textContent: 'No workspaces yet.' })]),
+            newWorkspaceRow,
+          ]),
+        ], {
+          action: canEdit && workspaces.length
+            ? button('Edit', () => renderManage(popup), { variant: 'wst-link wst-section-action', title: 'Rename, change icon, reorder or delete workspaces' })
+            : null,
+        }),
         section('Tidy up', [
           menuRow({
             iconName: 'sort',
@@ -794,17 +899,12 @@
             disabled: !duplicates.length,
           }),
         ]),
-        // Vivaldi's own workspace menu is hidden while this button replaces it; this is the
-        // way back to it for creating, renaming, re-iconing, reordering and deleting.
-        nativePicker() ? element('div', { className: 'wst-bottom' }, [menuRow({
-          iconName: 'workspace',
-          label: 'Edit workspaces',
-          detail: 'Create, rename, change icon, reorder or delete (Vivaldi\'s menu)',
-          onClick: () => { popup.remove(); openNativePicker(); },
-        })]) : null,
       ],
     });
   }
+
+  // Vivaldi's entry for tabs that belong to no workspace (switching to it sets none).
+  const NO_WORKSPACE = Object.freeze({ id: undefined, name: 'No workspace' });
 
   function menuRow({ iconName, label, detail, onClick, disabled = false, badge = null }) {
     const row = element('button', { type: 'button', className: 'wst-item wst-menu-row', onclick: onClick, disabled }, [
@@ -877,23 +977,26 @@
   }
 
   function workspaceRow(popup, workspace, entries, current) {
-    const tabs = entries.filter((entry) => entry.workspaceId === workspace.id).map((entry) => entry.tab);
+    const isNone = workspace.id === undefined;
+    const windowId = isNone ? current?.tab.windowId : undefined;
+    const tabs = entries.filter((entry) => inWorkspace(entry, workspace.id, windowId)).map((entry) => entry.tab);
     const sleepingCount = tabs.filter((tab) => tab.discarded).length;
     const awakeCount = tabs.length - sleepingCount;
     const detail = element('span', {
       className: 'wst-item-detail',
-      textContent: plural(tabs.length, 'tab') + (sleepingCount ? ` · ${sleepingCount} asleep` : ''),
+      textContent: plural(tabs.length, 'tab') + (sleepingCount ? ` · ${sleepingCount} asleep` : '') + (isNone ? ' in this window' : ''),
     });
+    const scope = isNone ? 'tabs without a workspace in this window' : 'tabs in this workspace';
 
-    const sleepButton = iconButton('sleep', 'Sleep: unload all tabs in this workspace', async () => {
+    const sleepButton = iconButton('sleep', `Sleep: unload all ${scope}`, async () => {
       setBusy(popup, true);
       detail.textContent = 'Putting tabs to sleep…';
-      await sleepWorkspace(workspace.id);
+      await sleepWorkspace(workspace.id, windowId);
       renderMain(popup);
     });
-    const wakeButton = iconButton('wake', 'Wake: reload sleeping tabs, a few at a time', async () => {
+    const wakeButton = iconButton('wake', `Wake: reload sleeping ${scope}, a few at a time`, async () => {
       setBusy(popup, true);
-      await wakeWorkspace(workspace.id, (doneCount, totalCount) => { detail.textContent = `Waking ${doneCount} of ${totalCount}…`; });
+      await wakeWorkspace(workspace.id, windowId, (doneCount, totalCount) => { detail.textContent = `Waking ${doneCount} of ${totalCount}…`; });
       renderMain(popup);
     });
     sleepButton.disabled = awakeCount === 0;
@@ -902,8 +1005,8 @@
     const isCurrent = current && current.workspaceId === workspace.id;
     const switchButton = element('button', {
       type: 'button',
-      className: 'wst-switch',
-      title: isCurrent ? 'Current workspace' : `Switch to ${workspace.name}`,
+      className: `wst-switch${isNone ? ' wst-none' : ''}`,
+      title: isCurrent ? 'Current workspace' : isNone ? 'Switch to the tabs in this window that are in no workspace' : `Switch to ${workspace.name}`,
       onclick: async () => {
         if (isCurrent) return;
         popup.remove();
@@ -1273,13 +1376,185 @@
     }
   }
 
-  // ---- Vivaldi's own workspace picker -------------------------------------
-  // Switching workspaces goes through Vivaldi's internal store, which mods can't reach, so
-  // we drive Vivaldi's picker instead: open it (hidden while .wst-ghost is set), then press
-  // the item, which Vivaldi handles on pointerup. That keeps Vivaldi's own behaviour, such
-  // as returning to the tab you last used in that workspace.
+  // ---- Edit workspaces ---------------------------------------------------
+  // Everything Vivaldi's workspace menu offers, through its own actions, so its store, prefs
+  // and other windows stay in step. Delete opens Vivaldi's own confirmation dialog.
+  // A draft ({ name, icon, emoji }) is a workspace being created; it survives re-renders.
+  function nextWorkspaceName(workspaces) {
+    const base = 'New Workspace';
+    if (!workspaces.some((workspace) => workspace.name === base)) return base;
+    const numbers = workspaces.map((workspace) => /^New Workspace (\d+)$/.exec(workspace.name)?.[1]).filter(Boolean).map(Number);
+    return `${base} ${Math.max(1, ...numbers) + 1}`;
+  }
+
+  function iconPicker(api, { icon: currentIcon, emoji }, { onIcon, onEmoji }) {
+    const grid = element('div', { className: 'wst-icon-grid' }, api.icons.map(({ index, svg }) => {
+      const choice = element('button', {
+        type: 'button',
+        className: `wst-icon-choice${!emoji && svg === currentIcon ? ' wst-selected' : ''}`,
+        title: 'Use this icon',
+        onclick: () => onIcon(index, svg),
+      }, [workspaceAvatar({ icon: svg }, 'wst-choice-glyph')]);
+      choice.setAttribute('aria-label', `Icon ${index + 1}`);
+      return choice;
+    }));
+    const emojiInput = element('input', { type: 'text', value: emoji ?? '', placeholder: 'none', maxLength: 8, className: 'wst-emoji-input' });
+    emojiInput.setAttribute('aria-label', 'Emoji');
+    emojiInput.onchange = () => onEmoji(emojiInput.value.trim() || undefined);
+    emojiInput.onkeydown = (event) => { if (event.key === 'Enter') emojiInput.blur(); };
+    return element('div', { className: 'wst-icon-picker' }, [
+      api.icons.length ? grid : null,
+      element('label', { className: 'wst-emoji-line' }, [
+        element('span', { className: 'wst-label', textContent: api.icons.length ? 'or an emoji' : 'Emoji' }),
+        emojiInput,
+        element('span', { className: 'wst-item-detail', textContent: 'shown instead of the icon' }),
+      ]),
+    ]);
+  }
+
+  async function renderManage(popup, { create = false, draft = null, openIconFor = null, flash } = {}) {
+    const api = vivaldiInternals();
+    if (!api) return renderMain(popup);
+    const { workspaceActions, dialogActions, workspaceStore } = api;
+    const [workspaces, entries, windowId] = await Promise.all([getWorkspaces(), getPageTabs(), currentWindowId()]);
+    let activeWindowById = null;
+    try { activeWindowById = workspaceStore.getActiveWorkspaces?.() ?? null; } catch { /* optional */ }
+
+    const randomIcon = () => {
+      try { return workspaceStore.getRandomIcon?.() ?? api.icons[Math.floor(Math.random() * api.icons.length)]?.svg; } catch { return api.icons[0]?.svg; }
+    };
+    const freshDraft = () => ({ name: nextWorkspaceName(workspaces), icon: randomIcon(), emoji: undefined });
+    if (create && !draft) draft = freshDraft();
+    const rerender = (options = {}) => renderManage(popup, { draft, ...options });
+
+    function manageItem(workspace, index) {
+      let savedName = workspace.name;
+      const nameInput = element('input', { type: 'text', value: savedName, spellcheck: false, className: 'wst-name-input' });
+      nameInput.setAttribute('aria-label', 'Workspace name');
+      nameInput.onchange = () => {
+        const name = nameInput.value.trim();
+        if (!name) { nameInput.value = savedName; return; }
+        if (name === savedName) return;
+        workspaceActions.setName(workspace.id, name);
+        savedName = name;
+        refreshButton();
+      };
+      nameInput.onkeydown = (event) => {
+        if (event.key === 'Enter') nameInput.blur();
+        if (event.key === 'Escape') { event.stopPropagation(); nameInput.value = savedName; nameInput.blur(); }
+      };
+
+      const pickerHost = element('div', { hidden: openIconFor !== workspace.id }, [iconPicker(api, workspace, {
+        onIcon: (iconIndex) => { workspaceActions.setIcon(workspace.id, iconIndex); rerender({ openIconFor: workspace.id }); },
+        onEmoji: (emoji) => { workspaceActions.setEmoji(workspace.id, emoji); rerender({ openIconFor: workspace.id }); },
+      })]);
+      const avatarButton = element('button', {
+        type: 'button', className: 'wst-avatar-button', title: 'Change icon',
+        onclick: () => { pickerHost.hidden = !pickerHost.hidden; },
+      }, [workspaceAvatar(workspace)]);
+
+      const move = (offset) => {
+        const ids = workspaces.map((candidate) => candidate.id);
+        [ids[index], ids[index + offset]] = [ids[index + offset], ids[index]];
+        workspaceActions.setOrder(ids);
+        rerender();
+      };
+      const upButton = iconButton('up', 'Move up', () => move(-1));
+      const downButton = iconButton('down', 'Move down', () => move(1));
+      upButton.disabled = index === 0;
+      downButton.disabled = index === workspaces.length - 1;
+
+      // Vivaldi won't delete a workspace that is open in another window.
+      const openIn = activeWindowById?.get?.(workspace.id);
+      const openElsewhere = openIn !== undefined && openIn !== windowId;
+      const deleteButton = iconButton('trash', openElsewhere ? 'Open in another window; switch away from it there first' : `Delete ${savedName}…`, () => {
+        popup.remove();
+        dialogActions.showDeleteWorkspace(windowId, { workspaceId: workspace.id });
+      });
+      deleteButton.disabled = openElsewhere;
+
+      const tabCount = entries.filter((entry) => entry.workspaceId === workspace.id).length;
+      return element('div', { className: 'wst-manage-item' }, [
+        element('div', { className: 'wst-manage-row' }, [
+          avatarButton,
+          nameInput,
+          element('span', { className: 'wst-item-detail wst-manage-count', textContent: plural(tabCount, 'tab') }),
+          upButton, downButton, deleteButton,
+        ]),
+        pickerHost,
+      ]);
+    }
+
+    function draftItem() {
+      const nameInput = element('input', { type: 'text', value: draft.name, spellcheck: false, className: 'wst-name-input', placeholder: 'Workspace name' });
+      nameInput.setAttribute('aria-label', 'New workspace name');
+      const createWorkspace = async () => {
+        const name = nameInput.value.trim();
+        if (!name || !(draft.icon || draft.emoji)) return;
+        setBusy(popup, true);
+        // Last argument: create in the background instead of switching to it, as Vivaldi does.
+        const id = await workspaceActions.addWorkspace(name, draft.icon, draft.emoji, undefined, true);
+        const created = { id, name, icon: draft.icon, emoji: draft.emoji };
+        renderManage(popup, {
+          flash: notice(`Created ${name}.`, [button('Switch to it', () => { popup.remove(); switchToWorkspace(created); }, { variant: 'wst-primary' })], 'wst-success'),
+        });
+      };
+      const cancel = () => rerender({ draft: null });
+      const createButton = button('Create', createWorkspace, { variant: 'wst-primary' });
+      createButton.disabled = !draft.name.trim();
+      nameInput.oninput = () => { draft.name = nameInput.value; createButton.disabled = !nameInput.value.trim(); };
+      nameInput.onkeydown = (event) => {
+        if (event.key === 'Enter') createWorkspace();
+        if (event.key === 'Escape') { event.stopPropagation(); cancel(); }
+      };
+
+      const pickerHost = element('div', { hidden: openIconFor !== 'draft' }, [iconPicker(api, draft, {
+        onIcon: (iconIndex, svg) => { draft.icon = svg; draft.emoji = undefined; rerender({ openIconFor: 'draft' }); },
+        onEmoji: (emoji) => { draft.emoji = emoji; rerender({ openIconFor: 'draft' }); },
+      })]);
+      const avatarButton = element('button', {
+        type: 'button', className: 'wst-avatar-button', title: 'Choose icon',
+        onclick: () => { pickerHost.hidden = !pickerHost.hidden; },
+      }, [workspaceAvatar(draft)]);
+
+      return element('div', { className: 'wst-manage-item wst-draft' }, [
+        element('div', { className: 'wst-manage-row' }, [avatarButton, nameInput, button('Cancel', cancel), createButton]),
+        pickerHost,
+      ]);
+    }
+
+    const newButton = button('New workspace', () => rerender({ draft: freshDraft() }), { iconName: 'plus', variant: 'wst-start' });
+    newButton.disabled = Boolean(draft);
+    showView(popup, {
+      title: 'Edit workspaces',
+      onBack: () => renderMain(popup),
+      body: [
+        flash ?? null,
+        element('div', { className: 'wst-island wst-manage' }, [
+          ...workspaces.map(manageItem),
+          draft ? draftItem() : null,
+          !workspaces.length && !draft ? element('p', { className: 'wst-hint', textContent: 'No workspaces yet.' }) : null,
+        ]),
+        element('p', { className: 'wst-hint wst-manage-hint', textContent: 'Click an icon to change it. A name saves when you press Enter or leave the field. Deleting asks first.' }),
+      ],
+      footer: [newButton, button('Done', () => renderMain(popup), { variant: 'wst-primary' })],
+    });
+
+    if (draft && openIconFor !== 'draft') {
+      const input = popup.querySelector('.wst-draft .wst-name-input');
+      input?.focus();
+      input?.select();
+      input?.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  // ---- Switching -----------------------------------------------------------
+  // Preferred: Vivaldi's own setActiveWorkspace, which returns to the tab you last used
+  // there, opens a start page in an empty workspace and focuses another window if the
+  // workspace is open there. Fallback: drive Vivaldi's hidden picker (open it while
+  // .wst-ghost hides it, then press the item, which Vivaldi handles on pointerup).
   const nativePicker = () => document.querySelector(NATIVE_PICKER_SELECTOR);
-  const nativePickerItems = () => [...document.querySelectorAll('.WorkspacePopup-Items .workspace-item-wrapper:not(.this-window)')];
+  const nativePickerItems = () => [...document.querySelectorAll('.WorkspacePopup-Items .workspace-item-wrapper:not(.this-window), .WorkspacePopup-Items .this-window')];
 
   function pressNativePicker() {
     const pickerButton = nativePicker()?.querySelector('button');
@@ -1308,7 +1583,9 @@
       nativePicker()?.querySelector('button')?.click(); // older builds toggle on click
       items = await waitFor(() => nativePickerItems().length && nativePickerItems());
     }
-    const target = items ? items.find((item) => itemName(item) === workspace.name) : null;
+    const target = !items ? null : workspace.id === undefined
+      ? items.find((item) => item.classList.contains('this-window'))
+      : items.find((item) => !item.classList.contains('this-window') && itemName(item) === workspace.name);
     if (!target) {
       if (items) pressNativePicker(); // close it again
       return false;
@@ -1321,14 +1598,30 @@
 
   // Fallback without the picker: activate the tab last used in that workspace.
   async function switchViaTab(workspace) {
-    const tabs = await tabsInWorkspace(workspace.id);
+    const windowId = workspace.id === undefined ? await currentWindowId() : undefined;
+    const tabs = await tabsInWorkspace(workspace.id, windowId);
     if (!tabs.length) return false;
     const [tab] = tabs.sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0) || (b.active ? 1 : 0) - (a.active ? 1 : 0));
     await chrome.tabs.update(tab.id, { active: true });
     return true;
   }
 
+  async function switchViaVivaldi(workspace) {
+    const pageActions = vivaldiInternals()?.pageActions;
+    const windowId = pageActions ? await currentWindowId() : undefined;
+    if (windowId === undefined) return false;
+    await pageActions.setActiveWorkspace(windowId, workspace.id);
+    return true;
+  }
+
   async function switchToWorkspace(workspace) {
+    try {
+      if (await switchViaVivaldi(workspace)) return;
+    } catch (error) {
+      console.error(LOG_PREFIX, 'setActiveWorkspace failed, trying the workspace button', error);
+    } finally {
+      refreshButton();
+    }
     document.documentElement.classList.add('wst-ghost');
     try {
       if (!(await switchViaNativePicker(workspace)) && !(await switchViaTab(workspace))) {
@@ -1341,17 +1634,6 @@
       document.documentElement.classList.remove('wst-ghost');
       refreshButton();
     }
-  }
-
-  // "Edit workspaces": show Vivaldi's button for as long as its menu is open.
-  async function openNativePicker() {
-    document.documentElement.classList.add('wst-show-native');
-    await delay(0);
-    pressNativePicker();
-    if (!(await waitFor(() => document.querySelector('.WorkspacePopup'), 400))) nativePicker()?.querySelector('button')?.click();
-    await waitFor(() => document.querySelector('.WorkspacePopup'));
-    await waitFor(() => !document.querySelector('.WorkspacePopup'), 10 * 60 * 1000);
-    document.documentElement.classList.remove('wst-show-native');
   }
 
   // ---- Popup + toolbar button --------------------------------------------
@@ -1469,7 +1751,7 @@
       display: flex; align-items: center; justify-content: center; color: var(--colorFg, #eee);
       background: var(--colorBg, #333); box-shadow: 0 0 0 1px rgba(0,0,0,.1), 0 3px 10px rgba(0,0,0,.3); cursor: pointer; }
     #${BUTTON_ID} .wst-glyph { display: flex; }
-    html.wst-replace-picker:not(.wst-show-native) ${NATIVE_PICKER_SELECTOR} { display: none !important; }
+    html.wst-replace-picker ${NATIVE_PICKER_SELECTOR} { display: none !important; }
     html.wst-ghost .WorkspacePopup, html.wst-ghost .button-popup:has(.WorkspacePopup) { opacity: 0 !important; pointer-events: none !important; }
     #${BUTTON_ID}.wst-picker > button { display: flex; align-items: center; gap: 6px; max-width: 200px; padding: 0 6px; border: 0;
       background: transparent; color: inherit; cursor: pointer; }
@@ -1528,7 +1810,32 @@
     ${P} .wst-island { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; padding: 3px; border-radius: var(--radius, 4px);
       background-color: var(--colorBg, rgba(255,255,255,.06)); }
     ${P} .wst-island > .wst-hint { padding: 6px; }
-    ${P} .wst-bottom { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--colorBorder, rgba(255,255,255,.1)); }
+    ${P} .wst-section-title .wst-section-action { margin-left: auto; font-size: 12px; font-weight: 400; }
+    ${P} .wst-new .wst-avatar, ${P} .wst-new .wst-item-title { color: var(--colorFgFaded, rgba(255,255,255,.7)); }
+    ${P} .wst-new:hover .wst-avatar, ${P} .wst-new:hover .wst-item-title { color: var(--colorFg, #eee); }
+    ${P} .wst-none .wst-avatar { opacity: .6; }
+
+    /* Edit workspaces */
+    ${P} .wst-manage { gap: 0; }
+    ${P} .wst-manage-item + .wst-manage-item { border-top: 1px solid var(--colorBgDark, rgba(0,0,0,.12)); }
+    .theme-dark ${P} .wst-manage-item + .wst-manage-item { border-top-color: var(--colorBgLighter, rgba(255,255,255,.06)); }
+    ${P} .wst-manage-row { display: flex; align-items: center; gap: 4px; padding: 4px; }
+    ${P} .wst-name-input { flex: 1 1 auto; }
+    ${P} .wst-manage-count { flex: 0 0 auto; margin: 0 4px; }
+    ${P} .wst-avatar-button { display: inline-flex; flex: 0 0 auto; padding: 0; border: 0; border-radius: var(--radius, 4px); background: transparent;
+      color: inherit; cursor: pointer; }
+    ${P} .wst-avatar-button:hover { background-color: var(--colorBgDark, rgba(0,0,0,.12)); }
+    .theme-dark ${P} .wst-avatar-button:hover { background-color: var(--colorBgLighter, rgba(255,255,255,.08)); }
+    ${P} .wst-icon-picker { display: flex; flex-direction: column; gap: 6px; padding: 2px 6px 9px 36px; }
+    ${P} .wst-icon-grid { display: grid; grid-template-columns: repeat(auto-fill, 28px); gap: 2px; }
+    ${P} .wst-icon-choice { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0;
+      border-radius: var(--radius, 4px); background: transparent; color: var(--colorFgFaded, rgba(255,255,255,.7)); cursor: pointer; }
+    ${P} .wst-icon-choice:hover { background-color: var(--colorBgDark, rgba(0,0,0,.12)); color: var(--colorFg, #eee); }
+    .theme-dark ${P} .wst-icon-choice:hover { background-color: var(--colorBgLighter, rgba(255,255,255,.08)); }
+    ${P} .wst-icon-choice.wst-selected { background-color: var(--colorHighlightBgAlpha, rgba(61,120,224,.18)); color: var(--colorHighlightBg, #3d78e0); }
+    ${P} .wst-emoji-line { display: flex; align-items: center; gap: 6px; }
+    ${P} input[type=text].wst-emoji-input { width: 64px; font-family: emoji, inherit; text-align: center; }
+    ${P} .wst-manage-hint { margin: 0 6px; }
     ${P} .wst-island .wst-workspace:hover { background-color: var(--colorBgDark, rgba(0,0,0,.12)); }
     .theme-dark ${P} .wst-island .wst-workspace:hover { background-color: var(--colorBgLighter, rgba(255,255,255,.06)); }
     ${P} .wst-island .wst-current { background-color: var(--colorHighlightBgAlpha, rgba(61,120,224,.18)); }

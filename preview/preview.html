@@ -4,7 +4,8 @@
   Vivaldi-style theme variables and mocked vivaldi.* / chrome.tabs APIs.
   Open this file directly in any browser. Nothing here touches real tabs.
   ?theme=light switches the theme, ?open=0 leaves the popup closed, ?icons=svg uses
-  Vivaldi-style SVG workspace icons instead of emoji.
+  Vivaldi-style SVG workspace icons instead of emoji, ?internals=0 hides the mocked Vivaldi
+  workspace actions (switching then goes through the stand-in picker, editing is off).
 -->
 <html lang="en">
 <head>
@@ -105,14 +106,23 @@
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="${color}"/>` +
     `<text x="8" y="12" font-family="Segoe UI,Arial" font-size="11" font-weight="700" fill="#fff" text-anchor="middle">${letter}</text></svg>`);
 
-  const WORKSPACES = [
+  const WORKSPACE_SEED = [
     { id: 101, name: 'Work', emoji: '💼', icon: '<svg viewBox="0 0 16 16"><path d="M5 3V2h6v1h3v10H2V3h3Zm1 0h4V2.9H6V3Z"/></svg>' },
     { id: 102, name: 'Media', emoji: '🎬', icon: '<svg viewBox="0 0 16 16"><path d="M4 2.5v11l10-5.5L4 2.5Z"/></svg>' },
     { id: 103, name: 'Research', emoji: '🔬', icon: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="black" stroke-width="2"/><path d="m10 10 4 4" stroke="black" stroke-width="2"/></svg>' },
     { id: 104, name: 'Personal', emoji: '🏠', icon: '<svg viewBox="0 0 16 16"><path d="M8 1.5 1.5 7.5H3.5V14h3.5v-4h2v4h3.5V7.5h2L8 1.5Z"/></svg>' },
   ];
   // Vivaldi uses the emoji when one is set, otherwise the icon.
-  if (params.get('icons') === 'svg') for (const workspace of WORKSPACES) delete workspace.emoji;
+  if (params.get('icons') === 'svg') for (const workspace of WORKSPACE_SEED) delete workspace.emoji;
+  // Stand-in for Vivaldi's icon set (setIcon takes an index into it).
+  const ICON_SET = [
+    ...WORKSPACE_SEED.map((workspace) => workspace.icon),
+    '<svg viewBox="0 0 16 16"><path d="M8 1.5 9.9 6h4.6l-3.7 2.8 1.4 4.7L8 10.6l-4.2 2.9 1.4-4.7L1.5 6h4.6L8 1.5Z"/></svg>',
+    '<svg viewBox="0 0 16 16"><path d="M8 14s-6-3.6-6-8a3.5 3.5 0 0 1 6-2.4A3.5 3.5 0 0 1 14 6c0 4.4-6 8-6 8Z"/></svg>',
+    '<svg viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="2"/></svg>',
+    '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+  ];
+  let WORKSPACES;
   const TAB_SEED = [
     ['https://www.figma.com/file/k2/Dashboard-redesign', 'Dashboard redesign – Figma', 'F', '#a259ff', 101, true],
     ['https://github.com/stibbz/vivaldi-workspace-tools', 'stibbz/vivaldi-workspace-tools', 'G', '#24292f', 101],
@@ -129,6 +139,8 @@
     ['https://www.reddit.com/r/vivaldibrowser/', 'r/vivaldibrowser', 'R', '#ff4500', 104],
     ['https://www.reddit.com/r/vivaldibrowser/', 'r/vivaldibrowser', 'R', '#ff4500', 104],
     ['https://docs.google.com/document/d/1/edit', 'Q1 planning – Google Docs', 'D', '#4285f4', 101],
+    ['https://news.ycombinator.com/', 'Hacker News', 'H', '#ff6600', undefined],
+    ['https://www.bbc.com/weather', 'BBC Weather', 'B', '#bb1919', undefined],
   ];
   const RULE_SEED = [
     { workspaceId: 102, expression: 'site:youtube.com OR site:youtu.be' },
@@ -138,6 +150,7 @@
 
   let tabs;
   function seed() {
+    WORKSPACES = WORKSPACE_SEED.map((workspace) => ({ ...workspace }));
     tabs = TAB_SEED.map(([url, title, letter, color, workspaceId, active], index) => ({
       id: index + 1, windowId: 1, index, url, title, active: Boolean(active), pinned: false, audible: false,
       discarded: index % 5 === 3, status: 'complete', favIconUrl: letterIcon(letter, color), lastAccessed: Date.now() - index * 60000,
@@ -152,6 +165,74 @@
   const copy = (tab) => ({ ...tab });
 
   const listeners = [];
+  const activate = (id) => {
+    for (const tab of tabs) tab.active = tab.id === id;
+    const tab = tabs.find((t) => t.id === id);
+    if (tab) { tab.lastAccessed = Date.now(); tab.discarded = false; }
+    drawChrome();
+    listeners.forEach((listener) => listener({ tabId: id, windowId: 1 }));
+  };
+
+  // Mock of Vivaldi's webpack registry, with the four modules the mod looks up by marker.
+  const storeListeners = new Set();
+  const changed = () => { storeListeners.forEach((listener) => listener()); drawChrome(); };
+  const byId = (id) => WORKSPACES.find((workspace) => workspace.id === id);
+  const activeWorkspaceId = () => { const active = tabs.find((tab) => tab.active); return active ? workspaceOf(active) : undefined; };
+  const moduleExports = {
+    1: { Z: {
+      addWorkspaceWithId() {},
+      async addWorkspace(name, icon, emoji) { const id = Date.now(); WORKSPACES.push({ id, name, icon, emoji }); changed(); return id; },
+      setName(id, name) { byId(id).name = name; changed(); },
+      setIcon(id, index) { Object.assign(byId(id), { icon: ICON_SET[index], emoji: undefined }); changed(); },
+      setEmoji(id, emoji) { byId(id).emoji = emoji; changed(); },
+      setOrder(ids) { WORKSPACES = ids.map(byId); changed(); },
+    } },
+    2: { ZP: {
+      closeWorkspaceTabs() {},
+      async setActiveWorkspace(windowId, workspaceId) {
+        let [tab] = tabs.filter((t) => workspaceOf(t) === workspaceId).sort((x, y) => y.lastAccessed - x.lastAccessed);
+        if (!tab) {
+          tab = { id: Math.max(0, ...tabs.map((t) => t.id)) + 1, windowId: 1, index: tabs.length, url: 'vivaldi://startpage', title: 'Start Page',
+            active: false, pinned: false, audible: false, discarded: false, status: 'complete', favIconUrl: letterIcon('V', '#ef3939'),
+            lastAccessed: Date.now(), vivExtData: JSON.stringify({ workspaceId }) };
+          tabs.push(tab);
+        }
+        activate(tab.id);
+      },
+    } },
+    3: { Z: {
+      showDeleteWorkspace(windowId, { workspaceId }) {
+        const workspace = byId(workspaceId);
+        if (!confirm(`(Stand-in for Vivaldi's dialog) Delete ${workspace.name} and close its tabs?`)) return;
+        const wasActive = activeWorkspaceId() === workspaceId;
+        tabs = tabs.filter((tab) => workspaceOf(tab) !== workspaceId);
+        WORKSPACES = WORKSPACES.filter((w) => w.id !== workspaceId);
+        if (wasActive) window.vivaldiMock.setActiveWorkspace(1, undefined);
+        changed();
+      },
+    } },
+    4: { S: ICON_SET, Z: {
+      getWorkspaces: () => WORKSPACES,
+      getActiveWorkspaceId: () => activeWorkspaceId(),
+      getActiveWorkspaces: () => new Map([[activeWorkspaceId(), 1]]),
+      getRandomIcon: () => ICON_SET[Math.floor(Math.random() * ICON_SET.length)],
+      addListener: (listener) => storeListeners.add(listener),
+      removeListener: (listener) => storeListeners.delete(listener),
+    } },
+  };
+  const webpackRequire = (id) => moduleExports[id];
+  webpackRequire.m = {
+    1: function workspaceActions() { /* addWorkspaceWithId */ },
+    2: function pageActions() { /* closeWorkspaceTabs: */ },
+    3: function dialogActions() { /* showDeleteWorkspace( */ },
+    4: function workspaceStore() { /* getRandomIcon( */ },
+  };
+  if (params.get('internals') !== '0') {
+    const chunks = [];
+    chunks.push = (chunk) => chunk[2]?.(webpackRequire);
+    window.webpackChunkgapp_browser_react = chunks;
+  }
+  window.vivaldiMock = moduleExports[2].ZP;
   window.vivaldi = {
     prefs: { get: (path, callback) => callback({ value: path === 'vivaldi.workspaces.list' ? WORKSPACES : [] }) },
     tabsPrivate: {
@@ -164,15 +245,7 @@
   window.chrome = {
     tabs: {
       query: async (filter = {}) => tabs.filter((tab) => !filter.active || tab.active).map(copy),
-      update: async (id, { active }) => {
-        if (!active) return;
-        for (const tab of tabs) tab.active = tab.id === id;
-        const tab = tabs.find((t) => t.id === id);
-        tab.lastAccessed = Date.now();
-        tab.discarded = false;
-        drawChrome();
-        listeners.forEach((listener) => listener({ tabId: id, windowId: 1 }));
-      },
+      update: async (id, { active }) => { if (active) activate(id); },
       onActivated: { addListener: (listener) => listeners.push(listener) },
       onUpdated: { addListener: () => {} },
       get: async (id) => { const tab = tabs.find((t) => t.id === id); if (!tab) throw new Error('No tab'); return copy(tab); },
@@ -194,9 +267,9 @@
     popup.className = 'button-popup';
     const items = document.createElement('div');
     items.className = 'WorkspacePopup WorkspacePopup-Items';
-    for (const workspace of WORKSPACES) {
+    for (const workspace of [{ id: undefined, name: 'No workspace' }, ...WORKSPACES]) {
       const item = document.createElement('button');
-      item.className = 'workspace-item-wrapper';
+      item.className = workspace.id === undefined ? 'this-window' : 'workspace-item-wrapper';
       const count = tabs.filter((tab) => workspaceOf(tab) === workspace.id).length;
       item.innerHTML = '<div class="avatar"></div><div class="title"><p></p><p class="tab-count"></p></div>';
       item.querySelector('.avatar').textContent = workspace.emoji ?? '▢';
