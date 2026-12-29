@@ -298,6 +298,10 @@
   function matchesTerm(term, page) {
     switch (term.operator) {
       case 'site': {
+        // "site:a.com,b.com" means any of them. The Exclude field used to save lists this way.
+        if (/^[^/]*,/.test(term.value)) {
+          return term.value.split(',').filter(Boolean).some((value) => matchesTerm({ ...term, value }, page));
+        }
         const slashIndex = term.value.indexOf('/');
         const host = slashIndex < 0 ? term.value : term.value.slice(0, slashIndex);
         const pathPrefix = slashIndex < 0 ? '' : term.value.slice(slashIndex);
@@ -572,11 +576,15 @@
     return value && value !== '""' ? `${operator}:${value}` : '';
   }
 
+  // An exclusion field takes a comma-separated list of sites, like the main field. Text that
+  // starts with inurl: or intitle: is one phrase, commas included.
+  const exclusionTerms = (text) => (/^\s*(inurl|intitle):/i.test(text) ? [text] : splitValues(text)).map(exclusionTerm).filter(Boolean);
+
   // AND is the loosest operator, so appending "-x" always means "<base> and not x", even when
   // the base contains OR. Exclusions without a base would match everything else, so drop them.
   function composeExpression(base, excludes) {
     if (!base.trim()) return '';
-    return [base.trim(), ...excludes.map(exclusionTerm).filter(Boolean).map((term) => `-${term}`)].join(' ');
+    return [base.trim(), ...excludes.flatMap(exclusionTerms).map((term) => `-${term}`)].join(' ');
   }
 
   // "a OR b OR c" where every term uses the same operator maps onto the simple form.
@@ -1194,7 +1202,7 @@
           preview.classList.add('wst-error');
           preview.textContent = `${error.message} at character ${error.position + 1}`;
         }
-        if (tree && (state.kind !== 'query' || state.excludes.some((text) => exclusionTerm(text)))) {
+        if (tree && (state.kind !== 'query' || state.excludes.some((text) => exclusionTerms(text).length))) {
           preview.append(element('span', { textContent: 'Saved as ' }), element('code', { textContent: rule.expression }));
         }
 
@@ -1255,7 +1263,7 @@
       const excludeButton = button('Exclude', () => {
         state.excludes.push('');
         renderExcludes(true);
-      }, { variant: 'wst-link', iconName: 'plus', title: 'Skip a site (or inurl:/intitle: term) that this rule would otherwise match' });
+      }, { variant: 'wst-link', iconName: 'plus', title: 'Skip sites (separate several with commas) or an inurl:/intitle: term that this rule would otherwise match' });
       renderExcludes();
 
       const kindSelect = selectBox(
