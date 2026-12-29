@@ -528,9 +528,9 @@
   // values and saves it as an ordinary expression, so the stored format is unchanged.
   // Anything the simple form can't express stays editable as an advanced query.
   const RULE_KINDS = {
-    site: { label: 'Site is', operator: 'site', placeholder: 'youtube.com, youtu.be' },
-    url: { label: 'URL contains', operator: 'inurl', placeholder: 'docs, /wiki/' },
-    title: { label: 'Title contains', operator: 'intitle', placeholder: 'Jira, invoice' },
+    site: { label: 'Site is', operator: 'site', placeholder: 'youtube.com' },
+    url: { label: 'URL contains', operator: 'inurl', placeholder: '/wiki/' },
+    title: { label: 'Title contains', operator: 'intitle', placeholder: 'invoice' },
     query: { label: 'Advanced query', placeholder: 'site:github.com -inurl:issues' },
   };
 
@@ -1180,7 +1180,7 @@
       const rule = rules[index];
       const state = states[index];
       const card = element('div', { className: 'wst-rule' });
-      const input = element('input', { type: 'text', spellcheck: false, value: state.kind === 'query' ? state.query : state.values.join(', ') });
+      const input = element('input', { type: 'text', spellcheck: false, value: state.kind === 'query' ? state.query : state.values[0] ?? '' });
       const baseExpression = () => (state.kind === 'query' ? state.query : buildExpression(state.kind, state.values));
       const recompose = () => { rule.expression = composeExpression(baseExpression(), state.excludes); };
       const preview = element('div', { className: 'wst-rule-preview' });
@@ -1224,46 +1224,100 @@
         if (!matching.length) { matchList.hidden = true; status.classList.remove('wst-open'); }
       };
 
+      const changed = () => { recompose(); update(); commit(); };
+
+      // Puts what was typed into items[index]. A comma starts a new field, so typing or pasting
+      // "a.com, b.com" gives two; the cursor follows the text after the comma.
+      const editItem = (items, index, field, render) => {
+        if (!field.value.trim()) field.value = ''; // the space in "a.com, b.com"
+        if (!field.value.includes(',')) {
+          items[index] = field.value;
+        } else {
+          const caretPart = field.value.slice(0, field.selectionStart).split(',').length - 1;
+          const parts = field.value.split(',').map((text, part) => ({ text: text.trim(), hasCaret: part === caretPart }))
+            .filter((part) => part.text || part.hasCaret);
+          items.splice(index, 1, ...parts.map((part) => part.text));
+          render(index + parts.findIndex((part) => part.hasCaret));
+        }
+        changed();
+      };
+
+      const itemRow = ({ label, value, placeholder, removeTitle, onInput, onRemove }) => {
+        const field = element('input', { type: 'text', spellcheck: false, value, placeholder });
+        field.oninput = () => onInput(field);
+        return element('div', { className: 'wst-rule-line' }, [
+          element('span', { className: 'wst-label', textContent: label }),
+          element('div', { className: 'wst-item-field' }, [field, iconButton('trash', removeTitle, onRemove)]),
+        ]);
+      };
+
+      // Sites or words: the first sits on the "When" line, the others get an "or" line each.
+      const valueList = element('div', { className: 'wst-item-rows' });
+      const removeValue = (valueIndex) => {
+        state.values.splice(valueIndex, 1);
+        changed();
+        renderValues(Math.min(valueIndex, state.values.length - 1));
+      };
+      const removeFirstButton = iconButton('trash', 'Remove', () => removeValue(0));
+      const addValueButton = button('Include', () => {
+        if (!state.values.length) state.values.push('');
+        state.values.push('');
+        renderValues(state.values.length - 1);
+      }, { variant: 'wst-link', iconName: 'plus', title: 'Match another site or word as well' });
+      function renderValues(focusAt) {
+        const isQuery = state.kind === 'query';
+        input.value = isQuery ? state.query : state.values[0] ?? '';
+        addValueButton.hidden = isQuery;
+        removeFirstButton.hidden = isQuery || state.values.length < 2;
+        valueList.replaceChildren(...(isQuery ? [] : state.values.slice(1)).map((value, offset) => itemRow({
+          label: 'or',
+          value,
+          placeholder: RULE_KINDS[state.kind].placeholder,
+          removeTitle: 'Remove',
+          onInput: (field) => editItem(state.values, offset + 1, field, renderValues),
+          onRemove: () => removeValue(offset + 1),
+        })));
+        if (focusAt !== undefined) [input, ...valueList.querySelectorAll('input')][focusAt]?.focus();
+      }
       input.oninput = () => {
         if (state.kind === 'query') {
           state.query = input.value;
+          changed();
         } else {
-          state.values = splitValues(input.value);
+          editItem(state.values, 0, input, renderValues);
         }
-        recompose();
-        update();
-        commit();
       };
+      renderValues();
 
       // Exclusions: one field each, "except [glance.draak.org] [x]", plus an Exclude button.
-      const excludeList = element('div', { className: 'wst-excludes' });
-      const renderExcludes = (focusLast = false) => {
-        excludeList.replaceChildren(...state.excludes.map((text, excludeIndex) => {
-          const field = element('input', { type: 'text', spellcheck: false, value: text, placeholder: 'glance.draak.org' });
-          field.oninput = () => {
-            state.excludes[excludeIndex] = field.value;
-            recompose();
-            update();
-            commit();
-          };
-          const removeButton = iconButton('trash', 'Remove exclusion', () => {
+      const excludeList = element('div', { className: 'wst-item-rows' });
+      const renderExcludes = (focusAt) => {
+        excludeList.replaceChildren(...state.excludes.map((text, excludeIndex) => itemRow({
+          label: 'except',
+          value: text,
+          placeholder: 'glance.draak.org',
+          removeTitle: 'Remove exclusion',
+          onInput: (field) => {
+            // An inurl: or intitle: phrase keeps its commas.
+            if (/^\s*(inurl|intitle):/i.test(field.value)) {
+              state.excludes[excludeIndex] = field.value;
+              changed();
+            } else {
+              editItem(state.excludes, excludeIndex, field, renderExcludes);
+            }
+          },
+          onRemove: () => {
             state.excludes.splice(excludeIndex, 1);
-            recompose();
-            update();
-            commit();
+            changed();
             renderExcludes();
-          });
-          return element('div', { className: 'wst-rule-line' }, [
-            element('span', { className: 'wst-label', textContent: 'except' }),
-            element('div', { className: 'wst-exclude-field' }, [field, removeButton]),
-          ]);
-        }));
-        if (focusLast) excludeList.lastElementChild?.querySelector('input')?.focus();
+          },
+        })));
+        if (focusAt !== undefined) excludeList.querySelectorAll('input')[focusAt]?.focus();
       };
       const excludeButton = button('Exclude', () => {
         state.excludes.push('');
-        renderExcludes(true);
-      }, { variant: 'wst-link', iconName: 'plus', title: 'Skip sites (separate several with commas) or an inurl:/intitle: term that this rule would otherwise match' });
+        renderExcludes(state.excludes.length - 1);
+      }, { variant: 'wst-link', iconName: 'plus', title: 'Skip a site (or an inurl:/intitle: term) that this rule would otherwise match' });
       renderExcludes();
 
       const kindSelect = selectBox(
@@ -1272,19 +1326,13 @@
         (newKind) => {
           if (newKind === 'query') {
             state.query = baseExpression();
-            input.value = state.query;
-          } else {
-            if (state.kind === 'query') {
-              const described = describeBase(state.query);
-              state.values = described.kind === 'query' ? [] : described.values;
-            }
-            input.value = state.values.join(', ');
+          } else if (state.kind === 'query') {
+            const described = describeBase(state.query);
+            state.values = described.kind === 'query' ? [] : described.values;
           }
           state.kind = newKind;
-          recompose();
-          update();
-          commit();
-          input.focus();
+          changed();
+          renderValues(0);
         },
         { className: 'wst-kind' },
       );
@@ -1324,9 +1372,10 @@
       card.append(
         element('div', { className: 'wst-rule-number', textContent: String(index + 1), title: 'Rules are checked top to bottom; the first match wins.' }),
         element('div', { className: 'wst-rule-main' }, [
-          element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'When' }), kindSelect, input]),
+          element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'When' }), kindSelect, element('div', { className: 'wst-first-field' }, [input, removeFirstButton])]),
+          valueList,
           excludeList,
-          element('div', { className: 'wst-rule-line wst-exclude-add' }, [element('span'), excludeButton]),
+          element('div', { className: 'wst-rule-line wst-item-add' }, [element('span'), element('div', {}, [addValueButton, excludeButton])]),
           element('div', { className: 'wst-rule-line' }, [element('span', { className: 'wst-label', textContent: 'move to' }), workspaceSelect, status]),
           preview,
           matchList,
@@ -1351,7 +1400,7 @@
           element('ul', {}, [
             element('li', { textContent: 'A rule sends tabs from a site (or with a word in their address or title) to a workspace.' }),
             element('li', { textContent: 'Nothing moves on its own: press Sort tabs to move open tabs that match.' }),
-            element('li', { textContent: 'Separate several sites or words with commas. Subdomains count too: youtube.com covers m.youtube.com.' }),
+            element('li', { textContent: 'Use Include to add more sites or words, or paste a list separated by commas. Subdomains count too: youtube.com covers m.youtube.com.' }),
             element('li', { textContent: 'Rules are checked top to bottom and the first match wins, so put specific rules above general ones.' }),
             element('li', { textContent: 'Changes save as you type.' }),
           ]),
@@ -1943,11 +1992,14 @@
     ${P} .wst-rule-line { display: grid; grid-template-columns: 52px 150px 1fr; gap: 6px; align-items: center; }
     ${P} .wst-rule-line .wst-label { text-align: right; }
     ${P} .wst-rule-line .wst-select { width: 100%; }
-    ${P} .wst-excludes { display: contents; }
-    ${P} .wst-exclude-field { grid-column: 2 / 4; display: flex; gap: 4px; align-items: center; min-width: 0; }
-    ${P} .wst-exclude-field input { flex: 1 1 auto; min-width: 0; }
-    ${P} .wst-exclude-add { margin-top: -4px; }
-    ${P} .wst-exclude-add .wst-link { justify-self: start; display: inline-flex; gap: 3px; align-items: center; font-size: 12px; }
+    ${P} .wst-item-rows { display: contents; }
+    ${P} .wst-first-field, ${P} .wst-item-field { display: flex; gap: 4px; align-items: center; min-width: 0; }
+    ${P} .wst-item-field { grid-column: 2 / 4; }
+    ${P} .wst-first-field input, ${P} .wst-item-field input { flex: 1 1 auto; min-width: 0; }
+    ${P} .wst-item-add { margin-top: -4px; }
+    ${P} .wst-item-add > div { grid-column: 2 / 4; display: flex; gap: 12px; }
+    ${P} .wst-item-add .wst-link { display: inline-flex; gap: 3px; align-items: center; font-size: 12px; }
+    ${P} .wst-item-add .wst-link[hidden], ${P} .wst-first-field .wst-icon-button[hidden] { display: none; }
     ${P} .wst-rule-tools { display: flex; flex-direction: column; gap: 0; }
     ${P} .wst-rule-preview { padding-left: 58px; font-size: 11.5px; color: var(--colorFgFadedMost, rgba(255,255,255,.5)); }
     ${P} .wst-rule-preview:empty { display: none; }
